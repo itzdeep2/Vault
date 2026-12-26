@@ -17,8 +17,18 @@ const list=()=>rows('SELECT data FROM roster').map(r=>JSON.parse(r.data))
 const get=id=>JSON.parse(rows('SELECT data FROM roster WHERE id=?',id)[0]?.data||'null')
 const save=m=>run('INSERT OR REPLACE INTO roster VALUES(?,?)',m.id,JSON.stringify(m))
 const keys=()=>rows('SELECT key FROM access').map(x=>x.key)
-const allowed=u=>u.id===owner||keys().some(x=>x===u.id||x===u.email)
+const allowed=u=>u.id===owner||!!rows('SELECT 1 FROM grants WHERE key IN (?,?)',u.id,u.email||'').length
 const binding=k=>createHash('sha256').update(k).digest('hex')
+const rights=['directory','projects','status','sync','categories']
+db.exec(`CREATE TABLE IF NOT EXISTS grants(key TEXT PRIMARY KEY, flags TEXT);
+CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, expiry INTEGER);
+CREATE TABLE IF NOT EXISTS audit(at INTEGER, actor TEXT, action TEXT);`)
+// Legacy invitations are suspended until the owner reviews them.
+const permissions=u=>u.id===owner?rights:JSON.parse(rows('SELECT flags FROM grants WHERE key IN (?,?) ORDER BY key=? DESC LIMIT 1',u.id,u.email||'',u.id)[0]?.flags||'[]')
+const audit=(u,action)=>{
+ run('INSERT INTO audit VALUES(?,?,?)',now(),u.id,action)
+ run('DELETE FROM audit WHERE rowid NOT IN (SELECT rowid FROM audit ORDER BY rowid DESC LIMIT 200)')
+}
 const uid=()=>randomBytes(32).toString('base64url'), sessions=new Map()
 const now=()=>Date.now(),hour=3600000
 setInterval(()=>{for(const [k,v] of sessions)if(v.end<now())sessions.delete(k)},60000).unref()
@@ -26,7 +36,7 @@ if(demo){
  const names=['Nova Finch','Milo Reed','Aria Lake','Sol Park','Luna Ray','Kai Stone','Tess Moss','Ivy West']
  names.forEach((name,i)=>{
  const id='UDEMO00'+(i+1)
- if(i)run('INSERT INTO access VALUES(?)',id)
+ if(i){run('INSERT INTO access VALUES(?)',id);run('INSERT INTO grants VALUES(?,?)',id,'[]')}
  save({id,name,handle:name.split(' ')[0].toLowerCase(),links:[],hca:['verified_eligible','needs_submission','verified','pending_review'][i%4],trust:['Trusted','Banned','Not shared'][i%3],share:true,updated:now()-hour*(i+1),projects:Array.from({length:1+(i*3)%5},(_,j)=>({ysws:['Blueprint','Stardance','Advent'][j%3],description:['Pocket weather station','A tiny pixel editor','Circuit journal','Custom macro pad','Cloud sketches'][j],hours:j+2,github_username:'demo-'+i}))})
  })
 }
@@ -69,16 +79,34 @@ async function sync(manual){
  }finally{active=false}
 }
 setInterval(()=>sync(false),65000).unref()
+if(!demo&&env.SLACK_APP_TOKEN&&env.SLACK_TEAM_ID){
+ const {connect}=await import('./slack.mjs')
+ const start=()=>connect(env.SLACK_APP_TOKEN,{
+   origin,team:env.SLACK_TEAM_ID,lookup:get,canJoin:id=>allowed({id}),
+   publish:m=>save({...m,grant:binding(m.id),token:uid()}),
+   remove:id=>run('DELETE FROM roster WHERE id=?',id),
+   once:(key,fn)=>{
+     if(!key)return 'Invalid command.'
+     run('DELETE FROM receipts WHERE expiry<?',now())
+     return run('INSERT OR IGNORE INTO receipts VALUES(?,?)',binding(key),now()+600000).changes?fn():'Already received.'
+   }
+ }).catch(()=>{console.error('Slack unavailable. Retrying in one minute.');setTimeout(start,60000)})
+ start()
+}
 const auth='https://auth.hackclub.com/oauth/',redirect_uri=origin+'/auth/callback',client_id=env.CLIENT_ID
 const cookie=demo?'vault':'__Host-vault'
 const assets={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
 export const server=createServer(async(req,res)=>{
  const url=new URL(req.url,'http://localhost'),path=url.pathname,q=url.searchParams
  res.setHeader('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
- res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer')
+ res.setHeader('X-Robots-Tag','noindex, nofollow, noarchive');res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer')
  const send=(obj,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(obj))}
  const go=to=>{res.writeHead(302,{Location:to});res.end()}
- const deny=()=>send({error:'Access denied'},403)
+ const deny=()=>{
+ if(path!=='/auth/callback')return send({error:'Access denied'},403)
+ res.writeHead(403,{'Content-Type':'text/html; charset=utf-8'})
+ res.end('<!doctype html><title>Access denied</title><link rel="stylesheet" href="/style.css"><main><h1>Access denied</h1><a href="/login">Sign in with another account</a></main>')
+}
  const sid=req.headers.cookie?.split('; ').find(x=>x.startsWith(cookie+'='))?.slice(cookie.length+1)
  const s=sessions.get(sid)
  function session(data,ttl){
@@ -112,7 +140,20 @@ export const server=createServer(async(req,res)=>{
  const u=demo?{id:owner,hca:'verified_eligible'}:s?.end>now()&&s.user
  if(!u||!allowed(u))return send({login:true},401)
  const admin=u.id===owner
- if(path==='/api'&&req.method==='GET')return send({admin,demo,id:u.id,hca:u.hca,connected:demo||!!env['SHIPS_'+u.id],people:list().map(({token,grant,...m})=>m),labels:Object.fromEntries(rows('SELECT * FROM labels').map(r=>[r.key,r.label])),keys:admin?keys():[]})
+ if(path==='/api'&&req.method==='GET'){
+ const flags=permissions(u),can=x=>flags.includes(x)
+ const people=list().filter(m=>m.id===u.id||can('directory')).map(({token,grant,...m})=>{
+ if(m.id!==u.id){
+ if(!can('projects')){m.projects=[];m.updated=0;m.error=false;m.share=false}
+ if(!can('status')){m.trust=m.hca='Not shared'}
+ }
+ return m
+ })
+ return send({admin,flags,demo,id:u.id,hca:u.hca,connected:demo||!!env['SHIPS_'+u.id],people,
+ labels:can('status')?Object.fromEntries(rows('SELECT * FROM labels').map(r=>[r.key,r.label])):{},
+ keys:admin?keys():[],grants:admin?Object.fromEntries(rows('SELECT * FROM grants').map(r=>[r.key,JSON.parse(r.flags)])):{},
+ audit:admin?rows('SELECT * FROM audit ORDER BY rowid DESC LIMIT 20'):[]})
+ }
  if(req.method!=='POST'||req.headers.origin!==origin||req.headers['content-type']!=='application/json')return deny()
  let body=''
  req.setEncoding('utf8')
@@ -127,20 +168,35 @@ export const server=createServer(async(req,res)=>{
  const links=b.links.slice(0,10).map(l=>({title:clean(l.title,60),url:safe(l.url)}))
  if(links.some(l=>!l.title||!l.url))return send({error:'Each link needs a title and HTTPS URL'},400)
  const keep=share&&prev?.share
- save({id:u.id,grant:binding(keys().includes(u.id)||admin?u.id:u.email),name,handle,hca:b.status?u.hca:'Not shared',trust:clean(b.trust,50)||'Not shared',links,share,token:uid(),projects:keep?prev.projects:[],updated:keep?prev.updated:0})
- }else if(!admin)return deny()
- else if(path==='/sync')return send({message:await sync(true)})
+ save({id:u.id,grant:binding(allowed({id:u.id})?u.id:u.email),name,handle,hca:b.status?u.hca:'Not shared',trust:clean(b.trust,50)||'Not shared',links,share,token:uid(),projects:keep?prev.projects:[],updated:keep?prev.updated:0})
+ }else if(path==='/sync'){
+ if(!permissions(u).includes('sync'))return deny()
+ audit(u,'Requested Ships sync')
+ return send({message:await sync(true)})
+ }
  else if(path==='/label'){
+ if(!permissions(u).includes('categories'))return deny()
+ audit(u,'Category edit requested')
  if(!list().some(m=>['hca','trust'].some(f=>f+':'+m[f]===b.key&&m[f]!=='Not shared')))return deny()
  run('INSERT OR REPLACE INTO labels VALUES(?,?)',b.key,clean(b.label,40))
  }else if(path==='/access'){
+ if(!admin)return deny()
  const k=clean(b.key,254),key=k.includes('@')?k.toLowerCase():k.toUpperCase()
  if(!/^(U[A-Z0-9]{6,}|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(key)||key===owner)return send({error:'Enter a valid Slack member ID or email'},400)
  if(b.remove){
+ run('DELETE FROM grants WHERE key=?',key)
  run('DELETE FROM access WHERE key=?',key)
+ audit(u,'Revoked '+key)
  for(const m of list())if(m.grant===binding(key)||m.id===key)run('DELETE FROM roster WHERE id=?',m.id)
  for(const [k,v] of sessions)if(v.user&&!allowed(v.user))sessions.delete(k)
- }else run('INSERT OR IGNORE INTO access VALUES(?)',key)
+ }else{
+ const flags=rights.filter(f=>Array.isArray(b.flags)&&b.flags.includes(f))
+ if(flags.includes('categories')&&(!flags.includes('status')||!flags.includes('directory')))return send({error:'Categories requires directory and status access'},400)
+ if((flags.includes('projects')||flags.includes('status'))&&!flags.includes('directory'))return send({error:'Enable directory access first'},400)
+ run('INSERT OR IGNORE INTO access VALUES(?)',key)
+ run('INSERT OR REPLACE INTO grants VALUES(?,?)',key,JSON.stringify(flags))
+ audit(u,'Saved '+key+' · '+(flags.join(', ')||'own profile only'))
+ }
  }else return deny()
  send({ok:true})
  }catch{send({error:'Request failed. Check configuration and try again.'},400)}

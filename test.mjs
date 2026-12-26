@@ -4,6 +4,16 @@ import {once} from 'node:events'
 import {mkdtempSync,readFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import vm from 'node:vm'
+import {command} from './slack.mjs'
+let profile
+const context={origin:'https://vault.example',team:'T1',lookup:()=>profile,remove:()=>profile=null,publish:m=>profile=m,canJoin:id=>id==='UAPPROVED'}
+const invoke=(text,user_id='UAPPROVED',team_id='T1')=>command({text,user_id,team_id,user_name:'Tester',command:'/vault'},context)
+invoke('join');assert.equal(profile,undefined)
+invoke('join confirm','UUNKNOWN');assert.equal(profile,undefined)
+invoke('join confirm','UAPPROVED','T2');assert.equal(profile,undefined)
+invoke('join confirm');assert.equal(profile.id,'UAPPROVED');assert.equal(profile.share,false)
+invoke('leave @another');assert.ok(profile)
+invoke('leave');assert.equal(profile,null)
 const js=readFileSync('app.js','utf8')
 process.chdir(mkdtempSync(tmpdir()+'/vault-'))
 const origin='https://vault.example',owner='UOWNER01',member='UMEMBER1'
@@ -20,7 +30,7 @@ await once(server,'listening')
 function call(path,cookie='',body){
  return new Promise((resolve,reject)=>{
  const req=request({host:'127.0.0.1',port:server.address().port,path,method:body?'POST':'GET',headers:{host:'vault.example',cookie,origin,'content-type':'application/json'}},r=>{
- let data='';r.on('data',x=>data+=x);r.on('end',()=>resolve({status:r.statusCode,c:r.headers['set-cookie']?.[0].split(';')[0],url:r.headers.location,data:data&&JSON.parse(data)}))
+ let data='';r.on('data',x=>data+=x);r.on('end',()=>resolve({status:r.statusCode,c:r.headers['set-cookie']?.[0].split(';')[0],url:r.headers.location,data:data.startsWith('<')?data:data&&JSON.parse(data)}))
  });req.on('error',reject);req.end(JSON.stringify(body))
  })
 }
@@ -34,7 +44,7 @@ try{
  const admin=(await login(owner)).c
  assert.equal((await login(member)).status,403)
  const key='member@example.org'
- await call('/access',admin,{key})
+ await call('/access',admin,{key,flags:['directory','status']})
  verified=false;assert.equal((await login(member)).status,403);verified=true
  const user=(await login(member)).c
  assert.equal((await call('/access',user,{key:member})).status,403)
@@ -59,5 +69,22 @@ try{
  await call('/access',admin,{key,remove:true})
  assert.equal((await call('/api',user)).status,401)
  assert.equal((await call('/api',admin)).data.people.length,0)
+ await call('/publish',admin,b)
+ await call('/access',admin,{key})
+ const limited=(await login(member)).c
+ assert.equal((await call('/api',limited)).data.people.length,0)
+ assert.equal((await call('/sync',limited,{})).status,403)
+ assert.equal((await call('/label',limited,{key:'trust:Banned'})).status,403)
+ await call('/access',admin,{key,flags:['directory']})
+ const restricted=(await call('/api',limited)).data
+ assert.equal(restricted.people[0].trust,'Not shared')
+ assert.equal(restricted.people[0].hca,'Not shared')
+ assert.deepEqual(restricted.labels,{})
+ assert.deepEqual(restricted.audit,[])
+ await call('/access',admin,{key,flags:['directory','status']})
+ assert.equal((await call('/api',limited)).data.people[0].trust,'Banned')
+ await call('/access',admin,{key,remove:true})
+ assert.equal((await call('/api',limited)).status,401)
+ console.log('Slack command, permission and revocation checks passed')
  console.log('Mock integration and filter checks passed')
 }finally{server.close()}

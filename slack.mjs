@@ -1,0 +1,33 @@
+// Socket Mode authenticates the connection. Only the invoking member can act.
+export function command(body,ctx){
+ const {origin,team,lookup,remove,publish,canJoin}=ctx
+ const id=body.user_id
+ if(!team||body.team_id!==team||body.command!=='/vault'||!/^U[A-Z0-9]{6,}$/.test(id))return 'Access denied.'
+ const action=(body.text||'').trim().toLowerCase()
+ if(action==='leave'){
+   remove(id)
+   return 'Your Vault profile and saved projects have been removed. This does not revoke your invitation.'
+ }
+ if(action==='status')return lookup(id)?'Your profile is shared. Use /vault leave to remove it.':'You have no shared profile.'
+ if(action==='join confirm'){
+   if(!canJoin(id))return 'Ask the owner for a Slack ID invitation or use your verified email on the website.'
+   if(lookup(id))return 'Already shared. Edit your profile on the website.'
+   const handle=String(body.user_name||id).trim().slice(0,40)||id
+   publish({id,handle,name:handle,hca:'Not shared',trust:'Not shared',links:[],share:false,projects:[],updated:0})
+   return 'Slack ID and handle shared. Edit your profile at '+origin+' or use /vault leave.'
+ }
+ return 'Use /vault join confirm to share your Slack ID and handle with current and future approved viewers until you leave. Use /vault status or /vault leave. You can also sign in at '+origin+' to choose individual fields.'
+}
+export async function connect(token,ctx){
+ const {SocketModeClient}=await import('@slack/socket-mode')
+ const client=new SocketModeClient({appToken:token})
+ client.on('error',()=>console.error('Slack connection error'))
+ client.on('slash_commands',async ({body,ack})=>{
+   try{
+     const text=ctx.once(body.trigger_id,()=>command(body,ctx))
+     await ack({response_type:'ephemeral',text})
+   }catch{console.error('Could not process Slack command')}
+ })
+ await client.start()
+ console.log('Vault Slack commands connected')
+}
