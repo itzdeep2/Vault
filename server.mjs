@@ -1,0 +1,147 @@
+import {createServer} from 'node:http'
+import {DatabaseSync} from 'node:sqlite'
+import {randomBytes,createHash} from 'node:crypto'
+import {readFileSync} from 'node:fs'
+process.umask(0o077)
+const env=process.env,demo=process.argv.includes('--demo'),port=Number(env.PORT||3000)
+const origin=demo?'http://localhost:'+port:env.ORIGIN,owner=demo?'UDEMO001':env.ADMIN_SLACK_ID
+if(!demo&&(!env.CLIENT_ID||!env.CLIENT_SECRET||!/^U[A-Z0-9]{6,}$/.test(owner)||!origin?.startsWith('https://')||new URL(origin).origin!==origin))throw Error('Check .env configuration')
+const db=new DatabaseSync(demo?':memory:':'vault.sqlite')
+db.exec(`PRAGMA secure_delete=ON;
+CREATE TABLE IF NOT EXISTS roster(id TEXT PRIMARY KEY, data TEXT);
+CREATE TABLE IF NOT EXISTS access(key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS labels(key TEXT PRIMARY KEY,label TEXT);
+CREATE TABLE IF NOT EXISTS limits(id TEXT PRIMARY KEY,until INTEGER);`)
+const run=(sql,...p)=>db.prepare(sql).run(...p), rows=(sql,...p)=>db.prepare(sql).all(...p)
+const list=()=>rows('SELECT data FROM roster').map(r=>JSON.parse(r.data))
+const get=id=>JSON.parse(rows('SELECT data FROM roster WHERE id=?',id)[0]?.data||'null')
+const save=m=>run('INSERT OR REPLACE INTO roster VALUES(?,?)',m.id,JSON.stringify(m))
+const keys=()=>rows('SELECT key FROM access').map(x=>x.key)
+const allowed=u=>u.id===owner||keys().some(x=>x===u.id||x===u.email)
+const binding=k=>createHash('sha256').update(k).digest('hex')
+const uid=()=>randomBytes(32).toString('base64url'), sessions=new Map()
+const now=()=>Date.now(),hour=3600000
+setInterval(()=>{for(const [k,v] of sessions)if(v.end<now())sessions.delete(k)},60000).unref()
+if(demo){
+ const names=['Nova Finch','Milo Reed','Aria Lake','Sol Park','Luna Ray','Kai Stone','Tess Moss','Ivy West']
+ names.forEach((name,i)=>{
+ const id='UDEMO00'+(i+1)
+ if(i)run('INSERT INTO access VALUES(?)',id)
+ save({id,name,handle:name.split(' ')[0].toLowerCase(),links:[],hca:['verified_eligible','needs_submission','verified','pending_review'][i%4],trust:['Trusted','Banned','Not shared'][i%3],share:true,updated:now()-hour*(i+1),projects:Array.from({length:1+(i*3)%5},(_,j)=>({ysws:['Blueprint','Stardance','Advent'][j%3],description:['Pocket weather station','A tiny pixel editor','Circuit journal','Custom macro pad','Cloud sketches'][j],hours:j+2,github_username:'demo-'+i}))})
+ })
+}
+const clean=(x,n=100)=>typeof x==='string'?x.trim().slice(0,n):''
+function safe(x){try{const u=new URL(x);if(u.protocol==='https:'&&!u.username&&!u.password)return u.href}catch{}return ''}
+const until=id=>rows('SELECT until FROM limits WHERE id=?',id)[0]?.until||0
+const delay=(id,t)=>run('INSERT OR REPLACE INTO limits VALUES(?,?)',id,Math.max(until(id),t))
+let active=false
+async function sync(manual){
+ if(active)return 'Sync already running'
+ if(until('*')>now())return 'Next sync available '+new Date(until('*')).toISOString()
+ active=true
+ let count=0,failed=0
+ try{
+ for(const m of list().sort((a,b)=>(a.updated||0)-(b.updated||0))){
+ if(!m.share||until(m.id)>now()||(!manual&&now()-m.updated<hour))continue
+ if(demo){m.updated=now();save(m);count++;continue}
+ const key=env['SHIPS_'+m.id]
+ if(!key)continue
+ delay('*',now()+61000)
+ delay(m.id,now()+600000)
+ try{
+ const r=await fetch('https://ships.hackclub.com/api/v1/me',{headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(20000),redirect:'error'})
+ if(r.status===429||r.headers.get('x-ratelimit-remaining')==='0'){
+ const wait=r.headers.get('retry-after'),reset=Number(r.headers.get('x-ratelimit-reset'))
+ delay('*',Math.max(now()+60000,(Number(wait)*1000+now())||Date.parse(wait)||0,reset>1e12?reset:reset*1000||0))
+ }
+ if(!r.ok)throw Error()
+ const data=await r.json()
+ if(!Array.isArray(data))throw Error()
+ const current=get(m.id)
+ if(current?.share&&current.token===m.token){
+ current.projects=data.map(p=>({ysws:clean(p.ysws),hours:Number(p.hours)||0,description:clean(p.description,6000),code_url:safe(p.code_url),demo_url:safe(p.demo_url),github_username:clean(p.github_username),approved_at:Number(p.approved_at)||null,screenshot_url:safe(p.screenshot_url)}))
+ current.updated=now();current.error=false;save(current);count++
+ }
+ }catch{failed++;const c=get(m.id);if(c?.share&&c.token===m.token){c.error=true;save(c)}}
+ break
+ }
+ return failed?'Ships unavailable. Check key or retry later.':count?'Updated '+count+' profiles':'No connected profiles due yet'
+ }finally{active=false}
+}
+setInterval(()=>sync(false),65000).unref()
+const auth='https://auth.hackclub.com/oauth/',redirect_uri=origin+'/auth/callback',client_id=env.CLIENT_ID
+const cookie=demo?'vault':'__Host-vault'
+const assets={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
+export const server=createServer(async(req,res)=>{
+ const url=new URL(req.url,'http://localhost'),path=url.pathname,q=url.searchParams
+ res.setHeader('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
+ res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer')
+ const send=(obj,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(obj))}
+ const go=to=>{res.writeHead(302,{Location:to});res.end()}
+ const deny=()=>send({error:'Access denied'},403)
+ const sid=req.headers.cookie?.split('; ').find(x=>x.startsWith(cookie+'='))?.slice(cookie.length+1)
+ const s=sessions.get(sid)
+ function session(data,ttl){
+ sessions.delete(sid);const k=uid();sessions.set(k,{...data,end:now()+ttl})
+ res.setHeader('Set-Cookie',cookie+'='+k+'; HttpOnly; SameSite=Lax; Path=/'+(demo?'':'; Secure'))
+ }
+ try{
+ if(req.headers.host!==new URL(origin).host)return deny()
+ if(Object.hasOwn(assets,path)){
+ res.setHeader('Content-Type',path==='/'?'text/html; charset=utf-8':path.endsWith('js')?'text/javascript':'text/css')
+ return res.end(readFileSync(assets[path]))
+ }
+ if(!demo&&path==='/login'){
+ const state=uid(),verifier=uid()
+ session({state,verifier},600000)
+ return go(auth+'authorize?'+new URLSearchParams({client_id,redirect_uri,state,response_type:'code',scope:'openid email slack_id verification_status',code_challenge_method:'S256',code_challenge:createHash('sha256').update(verifier).digest('base64url')}))
+ }
+ if(!demo&&path==='/auth/callback'){
+ if(!s?.state||s.end<now()||s.state!==q.get('state')||!q.get('code'))return deny()
+ sessions.delete(sid)
+ const post=await fetch(auth+'token',{method:'POST',redirect:'error',body:new URLSearchParams({client_id,redirect_uri,client_secret:env.CLIENT_SECRET,grant_type:'authorization_code',code:q.get('code'),code_verifier:s.verifier})})
+ const token=(await post.json()).access_token
+ if(!post.ok||!token)return deny()
+ const info=await fetch(auth+'userinfo',{redirect:'error',headers:{Authorization:'Bearer '+token}})
+ const p=await info.json()
+ if(!info.ok||!p.sub||!/^U[A-Z0-9]{6,}$/.test(p.slack_id))return deny()
+ const user={id:p.slack_id,email:p.email_verified===true?clean(p.email,254).toLowerCase():'',hca:clean(p.verification_status)||'Unknown'}
+ if(!allowed(user))return deny()
+ session({user},8*hour);return go('/')
+ }
+ const u=demo?{id:owner,hca:'verified_eligible'}:s?.end>now()&&s.user
+ if(!u||!allowed(u))return send({login:true},401)
+ const admin=u.id===owner
+ if(path==='/api'&&req.method==='GET')return send({admin,demo,id:u.id,hca:u.hca,connected:demo||!!env['SHIPS_'+u.id],people:list().map(({token,grant,...m})=>m),labels:Object.fromEntries(rows('SELECT * FROM labels').map(r=>[r.key,r.label])),keys:admin?keys():[]})
+ if(req.method!=='POST'||req.headers.origin!==origin||req.headers['content-type']!=='application/json')return deny()
+ let body=''
+ req.setEncoding('utf8')
+ for await(const chunk of req){body+=chunk;if(body.length>16000)return deny()}
+ const b=JSON.parse(body)
+ if(!allowed(u))return deny()
+ if(path==='/logout')sessions.delete(sid)
+ else if(path==='/remove')run('DELETE FROM roster WHERE id=?',u.id)
+ else if(path==='/publish'){
+ const prev=get(u.id),name=clean(b.name,60),handle=clean(b.handle,40),share=b.share===true
+ if(!name||!handle||b.agree!==true)return deny()
+ const links=b.links.slice(0,10).map(l=>({title:clean(l.title,60),url:safe(l.url)}))
+ if(links.some(l=>!l.title||!l.url))return send({error:'Each link needs a title and HTTPS URL'},400)
+ const keep=share&&prev?.share
+ save({id:u.id,grant:binding(keys().includes(u.id)||admin?u.id:u.email),name,handle,hca:b.status?u.hca:'Not shared',trust:clean(b.trust,50)||'Not shared',links,share,token:uid(),projects:keep?prev.projects:[],updated:keep?prev.updated:0})
+ }else if(!admin)return deny()
+ else if(path==='/sync')return send({message:await sync(true)})
+ else if(path==='/label'){
+ if(!list().some(m=>['hca','trust'].some(f=>f+':'+m[f]===b.key&&m[f]!=='Not shared')))return deny()
+ run('INSERT OR REPLACE INTO labels VALUES(?,?)',b.key,clean(b.label,40))
+ }else if(path==='/access'){
+ const k=clean(b.key,254),key=k.includes('@')?k.toLowerCase():k.toUpperCase()
+ if(!/^(U[A-Z0-9]{6,}|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(key)||key===owner)return send({error:'Enter a valid Slack member ID or email'},400)
+ if(b.remove){
+ run('DELETE FROM access WHERE key=?',key)
+ for(const m of list())if(m.grant===binding(key)||m.id===key)run('DELETE FROM roster WHERE id=?',m.id)
+ for(const [k,v] of sessions)if(v.user&&!allowed(v.user))sessions.delete(k)
+ }else run('INSERT OR IGNORE INTO access VALUES(?)',key)
+ }else return deny()
+ send({ok:true})
+ }catch{send({error:'Request failed. Check configuration and try again.'},400)}
+}).listen(port,'127.0.0.1',()=>console.log('Vault',origin))
