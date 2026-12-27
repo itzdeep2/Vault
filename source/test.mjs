@@ -246,9 +246,16 @@ try{
  assert.equal(badRepo.status,400)
  const deniedRepo=await call('/ships-lookup-repo',settingsMember,{id:member,repoUrl:'demo-user/cool-app'})
  assert.equal(deniedRepo.status,403)
+ // Earlier 429 test set limits['ships_rl'] to clock+1501s; confirm guard blocks before expiry
+ const blockedRepo=await call('/ships-lookup-repo',settingsAdmin,{id:member,repoUrl:'demo-user/cool-app'})
+ assert.equal(blockedRepo.status,429)
+ const repoClock=Date.now
+ try{
+ Date.now=()=>repoClock()+1505000
  const goodRepo=await call('/ships-lookup-repo',settingsAdmin,{id:member,repoUrl:'demo-user/cool-app'})
  assert.equal(goodRepo.status,200)
  assert.equal(goodRepo.data.found,1)
+ }finally{Date.now=repoClock}
  const repoUpdated=(await call('/api',settingsAdmin)).data.people.find(p=>p.id===member)
  assert.ok(repoUpdated.githubRepos.includes('https://github.com/demo-user/cool-app'))
  assert.ok(repoUpdated.projects.some(p=>p.id==='recABC123456'&&p.description==='Manual repo hit'))

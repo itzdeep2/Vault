@@ -74,8 +74,10 @@ const SHIPS_WINDOW_MS=120000
 const SHIPS_MAX_PER_WINDOW=50
 const shipsReqTimes=[]
 function pruneShipsWindow(){
- const cutoff=now()-SHIPS_WINDOW_MS
- while(shipsReqTimes.length&&shipsReqTimes[0]<=cutoff)shipsReqTimes.shift()
+ const t=now(),cutoff=t-SHIPS_WINDOW_MS
+ for(let i=shipsReqTimes.length-1;i>=0;i--){
+ if(shipsReqTimes[i]<=cutoff||shipsReqTimes[i]>t)shipsReqTimes.splice(i,1)
+ }
 }
 function hasShipsBudget(){
  pruneShipsWindow()
@@ -96,7 +98,8 @@ async function shipsFetch(endpointHref){
  return {rateLimited:true,status:429}
  }
  if(shipsReqTimes.length){
- const gap=2400-(now()-shipsReqTimes[shipsReqTimes.length-1])
+ const elapsed=now()-shipsReqTimes[shipsReqTimes.length-1]
+ const gap=elapsed>=0?2400-elapsed:0
  if(gap>0&&!demo)await new Promise(r=>setTimeout(r,gap))
  }
  shipsReqTimes.push(now())
