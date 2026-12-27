@@ -108,9 +108,10 @@ assert.equal(afterStale.hca,'verified','Newer HCA must not be overwritten by old
 assert.equal(afterStale.pronouns,'she/her','Details must still update even when SlackScan reply is older')
 assert.equal(afterStale.links.length,0,'Manually cleared links must stay cleared')
 assert.equal(nonGetCalls,0)
-assert.deepEqual(parseGithubInput('https://github.com/adityarai0133-rajput'),{repoUrl:'',username:'adityarai0133-rajput'})
-assert.deepEqual(parseGithubInput('user:adityarai0133-rajput'),{repoUrl:'',username:'adityarai0133-rajput'})
-assert.deepEqual(parseGithubInput('owner/repo'),{repoUrl:'https://github.com/owner/repo',username:'owner'})
+assert.deepEqual(parseGithubInput('https://github.com/adityarai0133-rajput'),{repoUrl:'',username:'adityarai0133-rajput',email:''})
+assert.deepEqual(parseGithubInput('user:adityarai0133-rajput'),{repoUrl:'',username:'adityarai0133-rajput',email:''})
+assert.deepEqual(parseGithubInput('owner/repo'),{repoUrl:'https://github.com/owner/repo',username:'owner',email:''})
+assert.deepEqual(parseGithubInput('bhavanasrinamthabad1809@gmail.com'),{repoUrl:'',username:'',email:'bhavanasrinamthabad1809@gmail.com'})
 env.noThreads=true
 const noThreadRes=await c.reask(id,['details','scan','ships'])
 env.noThreads=false

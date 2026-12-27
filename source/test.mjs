@@ -31,6 +31,9 @@ global.fetch=async url=>{
  if(mockRepoMode&&url.includes('/api/v2/ships?github_username=adityarai0133-rajput')){
  return Response.json({data:[{id:'recPROF99999',name:'profile-app',description:'Profile URL hit',program:{name:'Blueprint'},code_url:'https://github.com/adityarai0133-rajput/profile-app',hours:6,github_stars:4,author:{slack_id:null,github_username:'adityarai0133-rajput'}}],pagination:{next_cursor:null}})
  }
+ if(mockRepoMode&&url.includes('/api/v2/search?q=bhavana.demo%40example.org')){
+ return Response.json({data:[{id:'recMAIL77777',name:'mail-app',description:'Email search hit',program:{name:'Stardance'},code_url:'https://github.com/bhavana-dev/mail-app',hours:5,github_stars:2,author:{slack_id:null,github_username:'bhavana-dev'}}],pagination:{page:1,per_page:20,total:1}})
+ }
  assert(url.includes('/api/v2/users/UMEMBER1/ships?')||url.includes('/api/v2/ships?')||url.includes('/api/v2/autocomplete?'));calls++
  if(rateLimited)return new Response('',{status:429,headers:{'retry-after':'900'}})
  return Response.json({data:[{id:'ship1',description:'Test ship',code_url:'javascript:alert(1)',hours:3,author:{slack_id:member}}],pagination:{next_cursor:null}})
@@ -262,12 +265,18 @@ try{
  assert.equal(profUrl.status,200)
  assert.equal(profUrl.data.found,1)
  assert.equal(profUrl.data.ownerName,'adityarai0133-rajput')
+ const mailRes=await call('/ships-lookup-email',settingsAdmin,{id:member,email:'bhavana.demo@example.org'})
+ assert.equal(mailRes.status,200)
+ assert.equal(mailRes.data.found,1)
+ const mailDenied=await call('/ships-lookup-email',settingsMember,{id:member,email:'bhavana.demo@example.org'})
+ assert.equal(mailDenied.status,403)
  }finally{Date.now=repoClock}
  const repoUpdated=(await call('/api',settingsAdmin)).data.people.find(p=>p.id===member)
  assert.ok(repoUpdated.githubRepos.includes('https://github.com/demo-user/cool-app'))
  assert.ok(repoUpdated.projects.some(p=>p.id==='recABC123456'&&p.description==='Manual repo hit'))
  assert.ok(repoUpdated.projects.some(p=>p.id==='recPROF99999'&&p.stars===4))
  assert.equal(repoUpdated.githubUsername,'adityarai0133-rajput')
+ assert.ok(repoUpdated.projects.some(p=>p.id==='recMAIL77777'&&p.description==='Email search hit'))
  ctx.repoFix=repoUpdated
  vm.runInContext("d={...fixture,admin:true,demo:false};view(repoFix)",ctx)
  assert.match(vm.runInContext("modal.innerHTML",ctx),/search\.shymike\.dev\/project\/recABC123456/)

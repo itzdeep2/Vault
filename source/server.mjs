@@ -242,6 +242,128 @@ async function fetchShipsByPath(pathStr,params,memberId,expectedGh,expectedToken
  }while(cursor)
  return {records}
 }
+async function fetchShipById(shipId){
+ const cleanId=String(shipId||'').trim()
+ if(!/^rec[A-Za-z0-9]{8,24}$/.test(cleanId))return {rateLimited:false,ship:null}
+ const endpoint='https://ships.hackclub.com/api/v2/ships/'+encodeURIComponent(cleanId)
+ const res=await shipsFetch(endpoint)
+ if(res.rateLimited)return {rateLimited:true,ship:null}
+ if(!res.r||!res.r.ok)return {rateLimited:false,ship:null}
+ const payload=await res.r.json()
+ const item=payload?.data
+ return {rateLimited:false,ship:item?.id?mapShipRecord(item):null}
+}
+async function searchOtterProjectIds(queryStr){
+ const q=String(queryStr||'').trim()
+ if(!q)return []
+ try{
+ const u=new URL('https://search.shymike.dev/')
+ u.searchParams.set('q',q)
+ const r=await fetch(u.href,{method:'GET',signal:AbortSignal.timeout(10000),redirect:'follow',headers:{Accept:'text/html,application/json'}})
+ if(!r.ok)return []
+ const body=await r.text()
+ const ids=new Set()
+ for(const m of body.matchAll(/\/project\/(rec[A-Za-z0-9]{10,20})/g)){
+ ids.add(m[1])
+ if(ids.size>=10)break
+ }
+ return [...ids]
+ }catch{return []}
+}
+async function searchShipsByEmail(email,memberId,expectedToken,{includeOtter=false}={}){
+ const cleanEmail=String(email||'').trim().toLowerCase()
+ if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail))return {rateLimited:false,records:new Map(),source:'none',githubUsername:'',suggestions:[]}
+ const local=cleanEmail.split('@')[0]||''
+ const localNorm=normAlnum(local)
+ const records=new Map()
+ let source='none',githubUsername=''
+ const suggestions=[]
+ // 1. Direct email query on Ships API v2 /search
+ if(hasShipsBudget()){
+ const sUrl=new URL('https://ships.hackclub.com/api/v2/search')
+ sUrl.searchParams.set('q',cleanEmail)
+ sUrl.searchParams.set('per_page','20')
+ const sRes=await shipsFetch(sUrl.href)
+ if(sRes.rateLimited)return {rateLimited:true,records,source,githubUsername,suggestions}
+ if(sRes.r?.ok){
+ const sData=await sRes.r.json()
+ for(const item of sData?.data||[]){
+ if(!item?.id)continue
+ if(item.author?.slack_id&&item.author.slack_id!==memberId)continue
+ records.set(item.id,mapShipRecord(item))
+ if(!githubUsername&&item.author?.github_username)githubUsername=clean(item.author.github_username)
+ }
+ if(records.size)source='email-search'
+ }
+ }
+ // 2. Autocomplete on email local-part (e.g. bhavanasrinamthabad1809)
+ if(!records.size&&localNorm.length>=4&&hasShipsBudget()){
+ const acUrl=new URL('https://ships.hackclub.com/api/v2/autocomplete')
+ acUrl.searchParams.set('q',localNorm.slice(0,64))
+ acUrl.searchParams.set('type','user')
+ acUrl.searchParams.set('limit','10')
+ const acRes=await shipsFetch(acUrl.href)
+ if(acRes.rateLimited)return {rateLimited:true,records,source,githubUsername,suggestions}
+ if(acRes.r?.ok){
+ const acData=await acRes.r.json()
+ const fakeMember={handle:local,name:'',extra:{Email:cleanEmail}}
+ for(const item of acData?.data||[]){
+ if(item?.type!=='github_username'||!item.value)continue
+ const gh=String(item.value).trim()
+ const confidence=scoreGithubCandidate(gh,fakeMember)
+ suggestions.push({githubUsername:gh,ships:Number(item.ships)||0,confidence,query:localNorm})
+ }
+ suggestions.sort((a,b)=>b.confidence-a.confidence||b.ships-a.ships)
+ const best=suggestions[0]
+ if(best&&best.confidence>=0.80&&hasShipsBudget()){
+ const byGh=await fetchShipsByPath('/ships',{github_username:best.githubUsername},memberId,best.githubUsername,expectedToken)
+ if(byGh.rateLimited)return {rateLimited:true,records,source,githubUsername,suggestions}
+ if(byGh.records?.size){
+ for(const [rid,item] of byGh.records)records.set(rid,mapShipRecord(item))
+ source='email-autocomplete'
+ githubUsername=best.githubUsername
+ }
+ }
+ }
+ }
+ // 3. Local-part text search on Ships API v2 /search
+ if(!records.size&&local.length>=4&&hasShipsBudget()){
+ const s2Url=new URL('https://ships.hackclub.com/api/v2/search')
+ s2Url.searchParams.set('q',local.slice(0,64))
+ s2Url.searchParams.set('per_page','20')
+ const s2Res=await shipsFetch(s2Url.href)
+ if(s2Res.rateLimited)return {rateLimited:true,records,source,githubUsername,suggestions}
+ if(s2Res.r?.ok){
+ const s2Data=await s2Res.r.json()
+ const fakeMember={handle:local,name:'',extra:{Email:cleanEmail}}
+ for(const item of s2Data?.data||[]){
+ if(!item?.id)continue
+ if(item.author?.slack_id&&item.author.slack_id!==memberId)continue
+ const gh=clean(item.author?.github_username)
+ if(gh&&scoreGithubCandidate(gh,fakeMember)>=0.75){
+ records.set(item.id,mapShipRecord(item))
+ if(!githubUsername)githubUsername=gh
+ }
+ }
+ if(records.size)source='email-local-search'
+ }
+ }
+ // 4. Manual-only Otter lookup (https://search.shymike.dev/?q=<email>) -> resolve IDs via Ships v2
+ if(!records.size&&includeOtter&&hasShipsBudget()){
+ const otterIds=await searchOtterProjectIds(cleanEmail)
+ for(const oid of otterIds){
+ if(!hasShipsBudget())return {rateLimited:true,records,source,githubUsername,suggestions}
+ const fetched=await fetchShipById(oid)
+ if(fetched.rateLimited)return {rateLimited:true,records,source,githubUsername,suggestions}
+ if(fetched.ship){
+ records.set(fetched.ship.id,fetched.ship)
+ if(!githubUsername&&fetched.ship.github_username)githubUsername=fetched.ship.github_username
+ }
+ }
+ if(records.size)source='otter-email'
+ }
+ return {rateLimited:false,records,source,githubUsername,suggestions:suggestions.slice(0,8)}
+}
 // Uses documented Ships API v2 GET /api/v2/ships/lookup?code_url=...
 async function lookupShipsByRepoUrl(repoUrl){
  const norm=normalizeGithubRepo(repoUrl)
@@ -371,6 +493,18 @@ async function sync(manual,target){
  records=bySug.records
  matchInfo={source:'autocomplete-similar',githubUsername:best.githubUsername,confidence:best.confidence,suggestions:sug.suggestions,checkedAt:now()}
  }
+ }
+ }
+
+ // Step 3b: If still empty and member has an email, search Ships v2 by email & email local-part
+ if(!records.size&&m.extra?.Email&&hasShipsBudget()){
+ const byMail=await searchShipsByEmail(m.extra.Email,m.id,m.token,{includeOtter:false})
+ if(byMail.rateLimited){audit({id:m.id},'Ships rate limited during email lookup');queue(m);return 'Rate limited. Queue retained.'}
+ if(byMail.records?.size){
+ records=byMail.records
+ matchInfo={source:byMail.source,githubUsername:byMail.githubUsername||m.githubUsername||'',confidence:1,suggestions:byMail.suggestions||[],checkedAt:now()}
+ }else if(byMail.suggestions?.length&&!matchInfo.suggestions?.length){
+ matchInfo={...matchInfo,suggestions:byMail.suggestions}
  }
  }
 
@@ -568,7 +702,29 @@ export const server=createServer(async(req,res)=>{
  const m=get(id)
  if(!m)return send({error:'Member not found'},404)
  const parsed=parseGithubInput(b.repoUrl||'')
- if(!parsed.repoUrl&&!parsed.username)return send({error:'Enter a GitHub repo URL, profile URL, owner/repo, or username.'},400)
+ if(!parsed.repoUrl&&!parsed.username&&!parsed.email)return send({error:'Enter an email, GitHub profile URL, repo URL, owner/repo, or username.'},400)
+ if(parsed.email){
+ const nextEx={...(m.extra||{})}
+ if(!nextEx.Email)nextEx.Email=parsed.email
+ m.extra=nextEx;m.share=true;save(m)
+ if(!hasShipsBudget())return send({error:'Email saved, but Ships rate limit reached (50 req / 2 min). Retry in '+shipsRetrySeconds()+'s.'},429)
+ try{
+ const res=await searchShipsByEmail(parsed.email,id,m.token,{includeOtter:true})
+ if(res.rateLimited)return send({error:'Ships rate limit reached. Retry in '+shipsRetrySeconds()+'s.'},429)
+ const latest=get(id)
+ if(latest){
+ const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||Math.random(),p]))
+ for(const [rid,item] of res.records)merged.set(rid,item)
+ latest.projects=[...merged.values()]
+ if(res.githubUsername&&!latest.githubUsername&&!latest.manualEdits?.githubUsername)latest.githubUsername=res.githubUsername
+ latest.shipsMatch={source:res.records.size?res.source:'none',githubUsername:res.githubUsername||latest.githubUsername||'',confidence:res.records.size?1:0,suggestions:res.suggestions?.length?res.suggestions:(latest.shipsMatch?.suggestions||[]),checkedAt:now()}
+ latest.updated=now();latest.error=false;save(latest)
+ audit(u,'Email Ships lookup · '+id+' · '+res.records.size+' ships ('+res.source+')')
+ return send({ok:true,found:res.records.size,totalProjects:latest.projects.length,source:res.source,message:res.records.size?'Found '+res.records.size+' Ship(s) via '+res.source+' for '+parsed.email:'No Ships found for '+parsed.email+' yet. Click Open Otter (Email) to inspect.'})
+ }
+ return send({ok:true,found:res.records.size,message:'Search complete.'})
+ }catch(e){return send({error:'Email lookup failed: '+(e.message||'Ships unavailable')},400)}
+ }
  const repoUrl=parsed.repoUrl
  const ownerName=parsed.username
  if(repoUrl){
@@ -666,6 +822,33 @@ export const server=createServer(async(req,res)=>{
  }catch(e){
  return send({error:'GitHub saved, but lookup failed: '+(e.message||'Ships unavailable')},400)
  }
+ }
+ if(path==='/ships-lookup-email'){
+ if(!admin)return deny()
+ const id=clean(b.id,40).toUpperCase()
+ if(!/^U[A-Z0-9]{6,}$/.test(id))return send({error:'Invalid Slack ID'},400)
+ const m=get(id)
+ if(!m)return send({error:'Member not found'},404)
+ const email=clean(b.email||m.extra?.Email||'',254).toLowerCase()
+ if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return send({error:'No valid email address found for this member.'},400)
+ if(!hasShipsBudget())return send({error:'Ships rate limit reached (50 req / 2 min). Retry in '+shipsRetrySeconds()+'s.'},429)
+ try{
+ const res=await searchShipsByEmail(email,id,m.token,{includeOtter:true})
+ if(res.rateLimited)return send({error:'Ships rate limit reached. Retry in '+shipsRetrySeconds()+'s.'},429)
+ const latest=get(id)
+ if(latest){
+ const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||Math.random(),p]))
+ for(const [rid,item] of res.records)merged.set(rid,item)
+ latest.projects=[...merged.values()]
+ latest.share=true
+ if(res.githubUsername&&!latest.githubUsername&&!latest.manualEdits?.githubUsername)latest.githubUsername=res.githubUsername
+ latest.shipsMatch={source:res.records.size?res.source:'none',githubUsername:res.githubUsername||latest.githubUsername||'',confidence:res.records.size?1:0,suggestions:res.suggestions?.length?res.suggestions:(latest.shipsMatch?.suggestions||[]),checkedAt:now()}
+ latest.updated=now();latest.error=false;save(latest)
+ audit(u,'Email Ships lookup · '+id+' · '+res.records.size+' ships ('+res.source+')')
+ return send({ok:true,found:res.records.size,totalProjects:latest.projects.length,source:res.source,message:res.records.size?'Found '+res.records.size+' Ship(s) via '+res.source+' for '+email:'No Ships found for '+email+' yet. Click Open Otter (Email) to inspect.'})
+ }
+ return send({ok:true,found:res.records.size,message:'Search complete.'})
+ }catch(e){return send({error:'Email lookup failed: '+(e.message||'Ships unavailable')},400)}
  }
  if(path==='/resolve-channels'){
  if(!admin||demo)return deny()

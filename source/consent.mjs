@@ -43,19 +43,23 @@ export function normalizeGithubRepo(raw){
  return 'https://github.com/'+owner+'/'+repo
 }
 export function parseGithubInput(raw){
- if(typeof raw!=='string')return {repoUrl:'',username:''}
+ if(typeof raw!=='string')return {repoUrl:'',username:'',email:''}
  let s=raw.trim()
- if(!s||/\s/.test(s))return {repoUrl:'',username:''}
+ if(!s||/\s/.test(s))return {repoUrl:'',username:'',email:''}
+ if(/^mailto:/i.test(s))s=s.slice(7).trim()
+ if(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)&&s.length<=254){
+ return {repoUrl:'',username:'',email:s.toLowerCase()}
+ }
  if(/^user:/i.test(s))s=s.slice(5).trim()
  const repoUrl=normalizeGithubRepo(s)
- if(repoUrl)return {repoUrl,username:extractGithubFromUrl(repoUrl)}
+ if(repoUrl)return {repoUrl,username:extractGithubFromUrl(repoUrl),email:''}
  const fromUrl=extractGithubFromUrl(s)
- if(fromUrl)return {repoUrl:'',username:fromUrl}
+ if(fromUrl)return {repoUrl:'',username:fromUrl,email:''}
  const plain=s.replace(/^@+/,'')
  if(/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(plain)&&!RESERVED_GH.has(plain.toLowerCase())){
- return {repoUrl:'',username:plain}
+ return {repoUrl:'',username:plain,email:''}
  }
- return {repoUrl:'',username:''}
+ return {repoUrl:'',username:'',email:''}
 }
 export function extractGithubFromUrl(raw){
  if(typeof raw!=='string')return ''
@@ -209,17 +213,36 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  }
  async function slack(method,args,token=env.SLACK_BOT_TOKEN){
  if(!READ_ONLY_METHODS.has(method))throw Error('Blocked non-read Slack method: '+method)
+ const qs=new URLSearchParams(args||{}).toString()
+ const endpoint='https://slack.com/api/'+method+(qs?'?'+qs:'')
  for(let i=0;i<3;i++){
  const wait=Math.max(0,next-Date.now());next=Math.max(next,Date.now())+1300
  if(wait)await sleep(wait)
- const r=await request('https://slack.com/api/'+method+'?'+new URLSearchParams(args),{method:'GET',headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(20000)})
+ const r=await request(endpoint,{method:'GET',headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(20000)})
  if(r.status===429){next=Date.now()+1000*Math.max(1,Number(r.headers.get('retry-after'))||60);continue}
  const data=await r.json()
- if(data.error==='missing_scope')throw Error('missing_scope · '+method+' needs '+(SCOPE_HINT[method]||'channels:history')+' · reinstall Slack app')
- if(!r.ok||!data.ok)throw Error(['missing_scope','not_in_channel','invalid_auth','not_allowed_token_type','channel_not_found'].includes(data.error)?data.error:'Slack request failed')
+ if(data.error==='missing_scope'){
+ const needed=data.needed||SCOPE_HINT[method]||'channels:history'
+ throw Error('missing_scope · '+method+' needs '+needed+' · reinstall Slack app')
+ }
+ if(!r.ok||!data.ok){
+ const code=typeof data.error==='string'&&/^[a-z0-9_]+$/i.test(data.error)?data.error:'Slack request failed'
+ throw Error(code)
+ }
  return data
  }
  throw Error('Slack rate limited')
+ }
+ async function slackProfileRead(method,args){
+ try{
+ return await slack(method,args,env.SLACK_BOT_TOKEN)
+ }catch(e){
+ const userTok=typeof env.SLACK_USER_TOKEN==='string'&&env.SLACK_USER_TOKEN.startsWith('xoxp-')?env.SLACK_USER_TOKEN:''
+ if(userTok&&/missing_scope|not_allowed_token_type/.test(String(e.message))){
+ return await slack(method,args,userTok)
+ }
+ throw e
+ }
  }
  async function getFieldLabelMap(){
  const cached=sql('SELECT id,label,updated FROM field_labels').all()
@@ -227,7 +250,7 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  if(Date.now()<labelsBackoffUntil)return map
  if(Date.now()-labelsSyncedAt<6*3600000&&cached.length)return map
  try{
- const res=await slack('team.profile.get',{})
+ const res=await slackProfileRead('team.profile.get',{})
  const defs=res.profile?.fields||[]
  const ts=Date.now()
  const ins=sql('INSERT OR REPLACE INTO field_labels(id,label,updated) VALUES(?,?,?)')
@@ -404,7 +427,7 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  if(details){
  // Omit include_labels=true (Slack heavily rate-limits it); labels are cached via team.profile.get
  try{
- const profRes=await slack('users.profile.get',{user:id})
+ const profRes=await slackProfileRead('users.profile.get',{user:id})
  if(profRes.profile)p={...p,...profRes.profile,fields:profRes.profile.fields||p.fields}
  }catch(e){
  fullProfileWarning=' (profile API: '+String(e.message||'failed')+')'
