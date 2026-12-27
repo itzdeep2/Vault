@@ -45,7 +45,6 @@ function safe(x){try{const u=new URL(x);if(u.protocol==='https:'&&!u.username&&!
 const until=id=>rows('SELECT until FROM limits WHERE id=?',id)[0]?.until||0
 const delay=(id,t)=>run('INSERT OR REPLACE INTO limits VALUES(?,?)',id,Math.max(until(id),t))
 
-// Extracts text from both Slack msg.text and Block Kit msg.blocks
 export function extractSlackText(msg) {
   const parts = []
   if (msg?.text) parts.push(msg.text)
@@ -59,7 +58,6 @@ export function extractSlackText(msg) {
   return parts.join('\n')
 }
 
-// Parses SlackScan output (both DM and #what-is-my-slack-id thread replies)
 export function parseSlackScan(text, ts = String(now() / 1000)) {
   if (!text || !/Slack ID:/i.test(text)) return null
   const strip = v => v
@@ -124,7 +122,29 @@ function getSlackToken() {
   return env.SLACK_USER_TOKEN || env.SLACK_BOT_TOKEN || ''
 }
 
-// Reads thread replies from #what-is-my-slack-id (C0159TSJVH8)
+async function sendSlackScans(usernames) {
+  const token = getSlackToken()
+  const dmChannel = env.SLACKSCAN_DM_CHANNEL || 'D0D05ENV7K5'
+  if (!token) return { sent: 0, failed: usernames.length, errors: ['Missing SLACK_USER_TOKEN'] }
+  let sent = 0, failed = 0
+  const errors = []
+  for (const raw of usernames.slice(0, 100)) {
+    const cleanUser = clean(String(raw), 60).replace(/^@+/, '')
+    if (!cleanUser) continue
+    const res = await fetch('https://slack.com/api/chat.postMessage', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: dmChannel, text: `/scan @${cleanUser}` }),
+      signal: AbortSignal.timeout(15000)
+    })
+    const data = await res.json()
+    if (data.ok) sent++
+    else { failed++; errors.push(`@${cleanUser}: ${data.error}`) }
+    await new Promise(r => setTimeout(r, 1500))
+  }
+  return { sent, failed, errors }
+}
+
 async function syncSlackChannelThreads(limit = 25) {
   const token = getSlackToken()
   const channel = env.SLACK_CHANNEL_ID || 'C0159TSJVH8'
@@ -161,7 +181,6 @@ async function syncSlackChannelThreads(limit = 25) {
   return { saved, error: '' }
 }
 
-// Reads direct replies from SlackScan DM (D0D05ENV7K5)
 async function syncSlackScanDm(limit = 50) {
   const token = getSlackToken()
   const dmChannel = env.SLACKSCAN_DM_CHANNEL || 'D0D05ENV7K5'
@@ -186,7 +205,6 @@ async function syncSlackScanDm(limit = 50) {
   return { saved, error: '' }
 }
 
-// Ships API v2 (public, no API key required)
 async function syncShipsV2ForMember(m) {
   if (!m?.id || m.id.startsWith('UDEMO')) return 0
   const r = await fetch(`https://ships.hackclub.com/api/v2/users/${encodeURIComponent(m.id)}/ships?limit=50`, {
@@ -276,7 +294,7 @@ const cookie=demo?'vault':'__Host-vault'
 const assets={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
 const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://localhost'),path=url.pathname,q=url.searchParams
-  res.setHeader('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
+  res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
   res.setHeader('X-Robots-Tag','noindex, nofollow, noarchive');res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer')
   const send=(obj,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(obj))}
   const go=to=>{res.writeHead(302,{Location:to});res.end()}
@@ -364,13 +382,17 @@ const server=createServer(async(req,res)=>{
         const r=await syncSlackChannelThreads(Number(b.limit)||40)
         return send({ok:!r.error,message:r.error||`Imported ${r.saved} profiles from #what-is-my-slack-id`})
       }
+      if(Array.isArray(b.usernames)&&b.usernames.length){
+        const r=await sendSlackScans(b.usernames)
+        return send({ok:r.sent>0,message:`Sent ${r.sent} /scan commands (${r.failed} failed)`+(r.errors.length?' · '+r.errors[0]:'')})
+      }
       if(typeof b.text==='string'&&b.text.trim()){
         const p=parseSlackScan(clean(b.text,60000))
         if(!p)return send({error:'No valid SlackScan profile found in text'},400)
         saveParsedMember(p)
-        return send({ok:true,id:p.id,name:p.name,channels:p.channels.length})
+        return send({ok:true,id:p.id,name:p.name,channels:p.channels.length,message:`Saved ${p.name} (${p.id}) · ${p.channels.length} channels`})
       }
-      return send({error:'Provide text, fromDm: true, or fromChannel: true'},400)
+      return send({error:'Provide usernames, text, fromDm: true, or fromChannel: true'},400)
     }else if(path==='/label'){
       if(!permissions(u).includes('categories'))return deny()
       audit(u,'Category edit requested')
