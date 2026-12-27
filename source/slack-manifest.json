@@ -11,10 +11,14 @@
       {
         "command": "/vault",
         "description": "Manage your own Vault profile",
-        "usage_hint": "allow CODE [details] [ships] | decline CODE | status | leave | join",
+        "usage_hint": "allow CODE all | allow CODE [details] [scan] [ships] | decline CODE | status | leave",
         "should_escape": true
       }
-    ]
+    ],
+    "app_home": {
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    }
   },
   "oauth_config": {
     "scopes": {
@@ -22,13 +26,18 @@
         "commands",
         "channels:history",
         "chat:write",
-        "users:read"
+        "users:read",
+        "users:read.email",
+        "channels:read"
       ]
     }
   },
   "settings": {
     "socket_mode_enabled": true,
     "org_deploy_enabled": false,
-    "token_rotation_enabled": false
+    "token_rotation_enabled": false,
+    "interactivity": {
+      "is_enabled": true
+    }
   }
 }

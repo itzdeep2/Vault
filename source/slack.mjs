@@ -20,10 +20,23 @@ export function command(body,ctx){
  }
  return 'Use /vault join confirm to share your Slack ID and handle with current and future approved viewers until you leave. Use /vault status or /vault leave. You can also sign in at '+origin+' to choose individual fields.'
 }
+export function permissionClick(body,ctx){
+ const a=body?.actions?.[0]
+ if(body?.type!=='block_actions'||body.actions?.length!==1||!['vault_all','vault_decline'].includes(a?.action_id)||!/^([a-f0-9]{32})$/.test(a.value))return 'Invalid action.'
+ return command({user_id:body.user?.id,team_id:body.team?.id,command:'/vault',text:a.action_id==='vault_all'?'allow '+a.value+' all':'decline '+a.value},ctx)
+}
 export async function connect(token,ctx){
  const {SocketModeClient}=await import('@slack/socket-mode')
  const client=new SocketModeClient({appToken:token})
  client.on('error',()=>console.error('Slack connection error'))
+ client.on('interactive',async ({body,ack})=>{
+   try{
+     await ack()
+     const text=ctx.once(body.trigger_id,()=>permissionClick(body,ctx))
+     if(body.team?.id===ctx.team&&body.user?.id&&body.channel?.id&&text)
+       await ctx.feedback(body.channel.id,body.user.id,text)
+   }catch{console.error('Could not confirm Slack action. Check /vault status.')}
+ })
  client.on('slash_commands',async ({body,ack})=>{
    try{
      const text=ctx.once(body.trigger_id,()=>command(body,ctx))

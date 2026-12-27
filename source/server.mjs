@@ -126,7 +126,7 @@ if(!demo&&env.SLACK_APP_TOKEN&&env.SLACK_TEAM_ID){
  const start=()=>connect(env.SLACK_APP_TOKEN,{
    origin,team:env.SLACK_TEAM_ID,lookup:get,canJoin:id=>allowed({id}),
    publish:m=>save({...m,grant:binding(m.id),token:uid()}),
-   remove:requests.leave,answer:requests.answer,
+   remove:requests.leave,feedback:requests.feedback,answer:requests.answer,
    once:(key,fn)=>{
      if(!key)return 'Invalid command.'
      run('DELETE FROM receipts WHERE expiry<?',now())
@@ -206,7 +206,7 @@ export const server=createServer(async(req,res)=>{
  return m
  })
  cleanQueue()
- return send({admin,flags,demo,sessionHours:sessionHours(),id:u.id,hca:u.hca,connected:true,people,invites:admin?requests.status():undefined,
+ return send({admin,flags,demo,expiresAt:s?.end,sessionHours:sessionHours(),id:u.id,hca:u.hca,connected:true,people,invites:admin?requests.status():undefined,
  syncState:{ownQueued:pending().some(e=>e.id===u.id),...(can('sync')?{queued:pending().length,connected:list().filter(connected).length,active,next:until('*')}: {})},
  labels:can('status')?Object.fromEntries(rows('SELECT * FROM labels').map(r=>[r.key,r.label])):{},
  keys:admin?keys():[],grants:admin?Object.fromEntries(rows('SELECT * FROM grants').map(r=>[r.key,JSON.parse(r.flags)])):{},
@@ -219,6 +219,11 @@ export const server=createServer(async(req,res)=>{
  const b=JSON.parse(body)
  if(!allowed(u)||(!demo&&(sessions.get(sid)!==s||!valid(s))))return deny()
  if(s)s.last=now()
+ if(path==='/request-again'){
+ if(!admin||demo)return deny()
+ try{await requests.reask(b.id,b.fields);return send({message:'Permission request sent. Waiting for the member.'})}
+ catch(e){return send({error:e.message},400)}
+ }
  if(path==='/invite-preview'||path==='/invite-send'){
  if(!admin||demo)return deny()
  try{
@@ -257,7 +262,7 @@ export const server=createServer(async(req,res)=>{
  replyTs=ts
  }
  const keep=share&&prev?.share
- save({id:u.id,replyTs,grant:binding(allowed({id:u.id})?u.id:u.email),name,handle,bio:clean(b.bio,280),hca:b.status?u.hca:'Not shared',trust:clean(b.trust,50)||'Not shared',links,share,token:uid(),projects:keep?prev.projects:[],updated:keep?prev.updated:0})
+ save({id:u.id,replyTs,...(b.retain===true&&prev?.extra?{extra:prev.extra}:{}),grant:binding(allowed({id:u.id})?u.id:u.email),name,handle,bio:clean(b.bio,280),hca:b.status?u.hca:'Not shared',trust:clean(b.trust,50)||'Not shared',links,share,token:uid(),projects:keep?prev.projects:[],updated:keep?prev.updated:0})
  audit(u,b.source?'Own SlackScan preview published':'Own profile published')
  }else if(path==='/sync-own'){
  const m=get(u.id)

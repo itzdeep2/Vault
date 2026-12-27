@@ -80,6 +80,12 @@ try{
  vm.runInContext(js.slice(0,js.lastIndexOf('load()')),ctx)
  data.people.push({...data.people[0],trust:'Trusted'},{...data.people[0],hca:'unknown'})
  ctx.fixture=data
+ vm.runInContext("d=fixture;modal.insertAdjacentHTML=(_,html)=>modal.innerHTML+=html;modal.showModal=()=>{};view(d.people[0])",ctx)
+ assert.doesNotMatch(vm.runInContext("modal.innerHTML",ctx),/Request permission again/)
+ vm.runInContext("d={...fixture,admin:true,demo:false};view(d.people[0])",ctx)
+ assert.match(vm.runInContext("modal.innerHTML",ctx),/Request permission again/)
+ assert.equal((await call('/request-again',user,{id:member,fields:['scan']})).status,403)
+ console.log('Owner control rendering and non-owner denial passed')
  vm.runInContext("d=fixture;filters={hca:['needs_submission'],trust:['Banned']};render()",ctx)
  assert.match(nodes['#count'].textContent,/1 of 3/)
  await call('/label',admin,{key:'trust:Banned',label:'Review'})
@@ -167,6 +173,11 @@ try{
  assert.ok(nodes.main.innerHTML.includes(expected),section)
  assert.ok(nodes.nav.innerHTML.includes(section),section)
  }
+ const parseContacts=vm.runInContext('contactsFromJSON',ctx)
+ const example=[{username:'nova',slack_id:'UDEMO001'},{username:'nova',slack_id:'UDEMO002'}]
+ assert.equal(parseContacts(JSON.stringify(example)).length,2)
+ assert.throws(()=>parseContacts(JSON.stringify([example[0],example[0]])))
+ assert.throws(()=>parseContacts('["nova"]'))
  const ownJson=vm.runInContext('parseOwnJson',ctx)
  const record={id:owner,name:'My profile',handle:'mine',email:'ignored@example.org',trust:'ignored',links:[{title:'Project',url:'https://example.org'}]}
  assert.deepEqual(Object.keys(ownJson(JSON.stringify(record),owner)).sort(),['handle','links','name'])
@@ -189,5 +200,15 @@ try{
  try{assert.equal((await call('/session',settingsAdmin)).status,401)}finally{Date.now=clock}
  }finally{}
  console.log('Seven dashboard sections, self JSON validation, lookup and settings checks passed')
+ ctx.fixture=adminData
+ ctx.fetch=async()=>{throw Error('offline')}
+ vm.runInContext('d=fixture',ctx)
+ await vm.runInContext('checkSession()',ctx)
+ assert.equal(vm.runInContext('d.id',ctx),owner)
+ ctx.fetch=async()=>({status:401,ok:false})
+ nodes.dialog.close=()=>{}
+ await vm.runInContext('checkSession()',ctx)
+ assert.equal(vm.runInContext('d',ctx),null)
+ console.log('Temporary network interruption and actual session denial passed')
  console.log('Mock integration and filter checks passed')
 }finally{server.close()}
