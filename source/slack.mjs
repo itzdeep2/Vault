@@ -4,6 +4,8 @@ export function command(body,ctx){
  const id=body.user_id
  if(!team||body.team_id!==team||body.command!=='/vault'||!/^U[A-Z0-9]{6,}$/.test(id))return 'Access denied.'
  const action=(body.text||'').trim().toLowerCase()
+ const response=ctx.answer?.(id,action)
+ if(response!=null)return response
  if(action==='leave'){
    remove(id)
    return 'Your Vault profile and saved projects have been removed. This does not revoke your invitation.'

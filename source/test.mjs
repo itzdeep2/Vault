@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict'
+import {request} from 'node:http'
+import {once} from 'node:events'
+import {mkdtempSync,readFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import vm from 'node:vm'
+import {command} from './slack.mjs'
+let profile
+const context={origin:'https://vault.example',team:'T1',lookup:()=>profile,remove:()=>profile=null,publish:m=>profile=m,canJoin:id=>id==='UAPPROVED'}
+const invoke=(text,user_id='UAPPROVED',team_id='T1')=>command({text,user_id,team_id,user_name:'Tester',command:'/vault'},context)
+invoke('join');assert.equal(profile,undefined)
+invoke('join confirm','UUNKNOWN');assert.equal(profile,undefined)
+invoke('join confirm','UAPPROVED','T2');assert.equal(profile,undefined)
+invoke('join confirm');assert.equal(profile.id,'UAPPROVED');assert.equal(profile.share,false)
+invoke('leave @another');assert.ok(profile)
+invoke('leave');assert.equal(profile,null)
+delete process.env.SLACK_APP_TOKEN
+const js=readFileSync('app.js','utf8')
+process.chdir(mkdtempSync(tmpdir()+'/vault-'))
+const origin='https://vault.example',owner='UOWNER01',member='UMEMBER1'
+Object.assign(process.env,{ORIGIN:origin,ADMIN_SLACK_ID:owner,CLIENT_ID:'fake',CLIENT_SECRET:'fake',SHIPS_UMEMBER1:'mock',PORT:'0'})
+let who=owner,verified=true,calls=0,rateLimited=false
+global.fetch=async url=>{
+ if(url.endsWith('/token'))return Response.json({access_token:'dummy'})
+ if(url.endsWith('/userinfo'))return Response.json({sub:who,slack_id:who,email:'member@example.org',email_verified:verified,verification_status:'needs_submission'})
+ assert(url.includes('/api/v2/users/UMEMBER1/ships?'));calls++
+ if(rateLimited)return new Response('',{status:429,headers:{'retry-after':'900'}})
+ return Response.json({data:[{id:'ship1',description:'Test ship',code_url:'javascript:alert(1)',hours:3,author:{slack_id:member}}],pagination:{next_cursor:null}})
+}
+const {server}=await import('./server.mjs')
+await once(server,'listening')
+function call(path,cookie='',body){
+ return new Promise((resolve,reject)=>{
+ const req=request({host:'127.0.0.1',port:server.address().port,path,method:body?'POST':'GET',headers:{host:'vault.example',cookie,origin,'content-type':'application/json'}},r=>{
+ let data='';r.on('data',x=>data+=x);r.on('end',()=>resolve({status:r.statusCode,c:r.headers['set-cookie']?.[0].split(';')[0],url:r.headers.location,data:data.startsWith('<')?data:data&&JSON.parse(data)}))
+ });req.on('error',reject);req.end(JSON.stringify(body))
+ })
+}
+async function login(id){
+ who=id
+ const a=await call('/login')
+ return call('/auth/callback?code=test&state='+new URL(a.url).searchParams.get('state'),a.c)
+}
+try{
+ assert.equal((await call('/api')).status,401)
+ const admin=(await login(owner)).c
+ assert.equal((await login(member)).status,403)
+ const key='member@example.org'
+ await call('/access',admin,{key,flags:['directory','status']})
+ verified=false;assert.equal((await login(member)).status,403);verified=true
+ const user=(await login(member)).c
+ assert.equal((await call('/access',user,{key:member})).status,403)
+ const b={agree:true,share:true,status:true,trust:'Banned',name:'Test',handle:'test',links:[]}
+ await call('/publish',user,b)
+ await call('/sync',admin,{});await call('/sync',admin,{})
+ assert.equal(calls,1)
+ assert.equal((await call('/sync-all',admin,{})).status,200)
+ assert.equal((await call('/api',admin)).data.syncState.queued,1)
+ assert.equal((await call('/sync-own',user,{})).status,200)
+ const clock=Date.now
+ try{
+ Date.now=()=>clock()+601000
+ rateLimited=true
+ await call('/sync-all',admin,{})
+ assert.equal(calls,2)
+ assert.equal((await call('/api',admin)).data.syncState.queued,1)
+ await call('/sync-all',admin,{})
+ assert.equal(calls,2)
+ Date.now=()=>clock()+1502000
+ rateLimited=false
+ await call('/sync-all',admin,{})
+ assert.equal(calls,3)
+ assert.equal((await call('/api',admin)).data.syncState.queued,0)
+ }finally{Date.now=clock;rateLimited=false}
+ console.log('Ships queue, retry-after and own sync checks passed')
+ const data=(await call('/api',user)).data
+ assert.equal(data.people[0].projects[0].code_url,'')
+ assert.equal(data.keys.length,0)
+ const nodes={},ctx=vm.createContext({document:{querySelector:s=>nodes[s]??={}}})
+ vm.runInContext(js.slice(0,js.lastIndexOf('load()')),ctx)
+ data.people.push({...data.people[0],trust:'Trusted'},{...data.people[0],hca:'unknown'})
+ ctx.fixture=data
+ vm.runInContext("d=fixture;filters={hca:['needs_submission'],trust:['Banned']};render()",ctx)
+ assert.match(nodes['#count'].textContent,/1 of 3/)
+ await call('/label',admin,{key:'trust:Banned',label:'Review'})
+ assert.equal((await call('/api',user)).data.labels['trust:Banned'],'Review')
+ const range=vm.runInContext('checkRange',ctx)
+ const start=Date.parse('2024-02-29T00:00:00+05:30')*1000
+ for(const delta of [0,86399999999])assert.match(range('29/02/24','29/02/24',String(start+delta)),/IST/)
+ for(const delta of [-1,86400000000])assert.throws(()=>range('29/02/24','29/02/24',String(start+delta)))
+ for(const bad of ['29/02/23','31/04/24','00/00/24','1/02/24','01/03/24',''])assert.throws(()=>range(bad,'29/02/24',String(start)))
+ console.log('Date range checks passed')
+ ctx.URL=URL;ctx.member=member
+ ctx.raw='Slack ID: '+member+'\nDisplay Name: Finch\nHackatime Trust: :green: Banned\nEmail: private@example.org'
+ ctx.replyLink='https://hackclub.enterprise.slack.com/archives/C0159TSJVH8/p1700000000000000'
+ const parse=()=>vm.runInContext('ownReply(raw,replyLink,member)',ctx)
+ assert.deepEqual({...parse()},{name:'Finch',trust:'Banned',ts:'1700000000000000'})
+ ctx.raw+='\nSlack ID: UOTHER01'
+ assert.throws(parse)
+ const update=(ts,id=member)=>call('/publish',user,{...b,trust:'Trusted',source:{id,ts}})
+ assert.equal((await update('1700000000000000',owner)).status,403)
+ assert.equal((await update('1700000000000000')).status,200)
+ assert.equal((await update('1700000000000000')).status,409)
+ assert.equal((await update('1600000000000000')).status,409)
+ assert.equal((await update('1700000000000001')).status,200)
+ const current=(await call('/api',user)).data.people
+ assert.equal(current.length,1)
+ assert.equal(current[0].trust,'Trusted')
+ assert.equal(current[0].projects.length,1)
+ console.log('Self-import and ordering checks passed')
+ await call('/remove',user,{})
+ assert.equal((await call('/api',admin)).data.people.length,0)
+ await call('/publish',user,b)
+ await call('/access',admin,{key,remove:true})
+ assert.equal((await call('/api',user)).status,401)
+ assert.equal((await call('/api',admin)).data.people.length,0)
+ await call('/publish',admin,b)
+ await call('/access',admin,{key})
+ const limited=(await login(member)).c
+ assert.equal((await call('/lock',limited,{})).status,403)
+ assert.equal((await call('/api',limited)).data.people.length,0)
+ assert.equal((await call('/sync',limited,{})).status,403)
+ assert.equal((await call('/sync-all',limited,{})).status,403)
+ assert.equal((await call('/sync-own',limited,{})).status,400)
+ assert.equal((await call('/label',limited,{key:'trust:Banned'})).status,403)
+ await call('/access',admin,{key,flags:['directory']})
+ const restricted=(await call('/api',limited)).data
+ assert.equal(restricted.people[0].trust,'Not shared')
+ assert.equal(restricted.people[0].hca,'Not shared')
+ assert.deepEqual(restricted.labels,{})
+ assert.deepEqual(restricted.audit,[])
+ await call('/access',admin,{key,flags:['directory','status']})
+ assert.equal((await call('/api',limited)).data.people[0].trust,'Banned')
+ await call('/access',admin,{key,remove:true})
+ assert.equal((await call('/api',limited)).status,401)
+ console.log('Slack command, permission and revocation checks passed')
+ const other=(await login(owner)).c
+ assert.equal((await call('/session',other)).status,200)
+ assert.equal((await call('/lock',admin,{})).status,200)
+ assert.equal((await call('/session',other)).status,401)
+ assert.equal((await call('/session',admin)).status,200)
+ const time=Date.now
+ try{
+ Date.now=()=>time()+901000
+ assert.equal((await call('/session',admin)).status,200)
+ Date.now=()=>time()+72*3600000+1000
+ assert.equal((await call('/session',admin)).status,401)
+ assert.equal((await call('/api',admin)).status,401)
+ }finally{Date.now=time}
+ const newer=(await login(owner)).c
+ assert.equal((await call('/logout',newer,{})).status,200)
+ assert.equal((await call('/api',newer)).status,401)
+ const projects=vm.runInContext('projectsPage',ctx)
+ nodes['#findproject']={value:'Test ship'}
+ nodes['#program']={value:''}
+ nodes['#order']={value:'Newest'}
+ projects()
+ assert.match(nodes['.cards'].innerHTML,/Test ship/)
+ console.log('Project rendering, 72-hour expiry, sign-out and session controls passed')
+ const adminData=(await call('/api',(await login(owner)).c)).data
+ ctx.fixture=adminData
+ vm.runInContext('d=fixture',ctx)
+ for(const [section,expected] of [['Individual Lookup','Individual lookup'],['JSON Import','Import my JSON profile'],['SlackScan Import','Import my SlackScan reply'],['Ships Sync','Ships sync'],['Activity History','Activity history'],['Access Control','Access control'],['Settings','Session security']]){
+ ctx.section=section
+ ctx.document.querySelectorAll=()=>[]
+ vm.runInContext('page=section;render()',ctx)
+ assert.ok(nodes.main.innerHTML.includes(expected),section)
+ assert.ok(nodes.nav.innerHTML.includes(section),section)
+ }
+ const ownJson=vm.runInContext('parseOwnJson',ctx)
+ const record={id:owner,name:'My profile',handle:'mine',email:'ignored@example.org',trust:'ignored',links:[{title:'Project',url:'https://example.org'}]}
+ assert.deepEqual(Object.keys(ownJson(JSON.stringify(record),owner)).sort(),['handle','links','name'])
+ assert.throws(()=>ownJson(JSON.stringify([record]),owner))
+ assert.throws(()=>ownJson(JSON.stringify({...record,id:member}),owner))
+ assert.throws(()=>ownJson(JSON.stringify({...record,links:[{title:'X',url:'javascript:alert(1)'}]}),owner))
+ const lookup=vm.runInContext('matchSharedRecord',ctx)
+ assert.equal(lookup('@test',adminData.people).length,1)
+ assert.equal(lookup('UUNKNOWN',adminData.people).length,0)
+ const settingsAdmin=(await login(owner)).c
+ await call('/access',settingsAdmin,{key})
+ const settingsMember=(await login(member)).c
+ assert.equal((await call('/settings',settingsMember,{hours:12})).status,403)
+ assert.equal((await call('/settings',settingsAdmin,{hours:100})).status,400)
+ assert.equal((await call('/settings',settingsAdmin,{hours:24})).status,200)
+ assert.equal((await call('/api',settingsAdmin)).data.sessionHours,24)
+ assert.ok((await call('/api',settingsAdmin)).data.audit.some(a=>a.action.includes('Session duration changed')))
+ try{
+ const clock=Date.now;Date.now=()=>clock()+25*3600000
+ try{assert.equal((await call('/session',settingsAdmin)).status,401)}finally{Date.now=clock}
+ }finally{}
+ console.log('Seven dashboard sections, self JSON validation, lookup and settings checks passed')
+ console.log('Mock integration and filter checks passed')
+}finally{server.close()}
