@@ -1,4 +1,4 @@
-import {consent,safeHttps,extractGithubFromUrl,normalizeGithubRepo,isPrivateFieldLabel} from './consent.mjs'
+import {consent,safeHttps,extractGithubFromUrl,normalizeGithubRepo,parseGithubInput,isPrivateFieldLabel} from './consent.mjs'
 import {createServer} from 'node:http'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
@@ -560,38 +560,46 @@ export const server=createServer(async(req,res)=>{
  audit(u,'Edited profile · '+id+(next.githubUsername?' (@'+next.githubUsername+')':''))
  return send({ok:true,message:'Member profile updated.'})
  }
- // Manual GitHub repository save + immediate Ships API v2 lookup (/ships/lookup + owner fallback)
+ // Manual GitHub repository OR profile URL OR username save + immediate Ships API v2 lookup
  if(path==='/ships-lookup-repo'){
  if(!admin)return deny()
  const id=clean(b.id,40).toUpperCase()
  if(!/^U[A-Z0-9]{6,}$/.test(id))return send({error:'Invalid Slack ID'},400)
  const m=get(id)
  if(!m)return send({error:'Member not found'},404)
- const repoUrl=normalizeGithubRepo(b.repoUrl||'')
- if(!repoUrl)return send({error:'Enter a valid GitHub repository URL (https://github.com/owner/repo or owner/repo).'},400)
- const ownerName=extractGithubFromUrl(repoUrl)
+ const parsed=parseGithubInput(b.repoUrl||'')
+ if(!parsed.repoUrl&&!parsed.username)return send({error:'Enter a GitHub repo URL, profile URL, owner/repo, or username.'},400)
+ const repoUrl=parsed.repoUrl
+ const ownerName=parsed.username
+ if(repoUrl){
  const prevRepos=Array.isArray(m.githubRepos)?m.githubRepos:[]
- const nextRepos=[repoUrl,...prevRepos.filter(x=>x.toLowerCase()!==repoUrl.toLowerCase())].slice(0,20)
- m.githubRepos=nextRepos
+ m.githubRepos=[repoUrl,...prevRepos.filter(x=>x.toLowerCase()!==repoUrl.toLowerCase())].slice(0,20)
  m.manualEdits={...(m.manualEdits||{}),githubRepos:true}
  if(!m.githubUsername&&ownerName)m.githubUsername=ownerName
+ }else if(ownerName){
+ m.githubUsername=ownerName
+ m.manualEdits={...(m.manualEdits||{}),githubUsername:true}
+ }
  m.share=true
  save(m)
  if(!hasShipsBudget()){
  const waitSec=shipsRetrySeconds()
- return send({error:'Repo saved, but Ships rate limit reached (50 req / 2 min). Retry in '+waitSec+'s.',repoUrl,ownerName},429)
+ return send({error:'Saved, but Ships rate limit reached (50 req / 2 min). Retry in '+waitSec+'s.',repoUrl,ownerName},429)
  }
  try{
+ let foundMap=new Map()
+ let source=repoUrl?'manual-repo':'manual-gh'
+ if(repoUrl){
  const lk=await lookupShipsByRepoUrl(repoUrl)
  if(lk.rateLimited)return send({error:'Repo saved, but Ships returned 429. Retry in '+shipsRetrySeconds()+'s.',repoUrl,ownerName},429)
- let foundMap=lk.records
- let source='manual-repo'
+ foundMap=lk.records
+ }
  if(!foundMap.size&&ownerName&&hasShipsBudget()){
  const byOwner=await fetchShipsByPath('/ships',{github_username:ownerName},id,ownerName,m.token)
- if(byOwner.rateLimited)return send({error:'Repo saved, but Ships returned 429. Retry in '+shipsRetrySeconds()+'s.',repoUrl,ownerName},429)
+ if(byOwner.rateLimited)return send({error:'Saved, but Ships returned 429. Retry in '+shipsRetrySeconds()+'s.',repoUrl,ownerName},429)
  if(byOwner.records?.size){
  for(const [rid,item] of byOwner.records)foundMap.set(rid,mapShipRecord(item))
- source='manual-repo-owner'
+ source=repoUrl?'manual-repo-owner':'manual-gh'
  }
  }
  const latest=get(id)
@@ -603,25 +611,26 @@ export const server=createServer(async(req,res)=>{
  source:foundMap.size?source:'none',
  githubUsername:ownerName||latest.githubUsername||'',
  confidence:foundMap.size?1:0,
- lastRepoUrl:repoUrl,
+ lastRepoUrl:repoUrl||latest.shipsMatch?.lastRepoUrl||'',
  suggestions:latest.shipsMatch?.suggestions||[],
  checkedAt:now()
  }
  latest.updated=now();latest.error=false
  save(latest)
- audit(u,'Manual repo lookup · '+id+' · '+foundMap.size+' ships ('+repoUrl+')')
+ const targetLabel=repoUrl||('@'+ownerName)
+ audit(u,'Manual GitHub lookup · '+id+' · '+foundMap.size+' ships ('+targetLabel+')')
  return send({
  ok:true,
  repoUrl,
  ownerName,
  found:foundMap.size,
  totalProjects:latest.projects.length,
- message:foundMap.size?'Found '+foundMap.size+' Ship(s) via '+source+' for '+repoUrl:'Repo saved. No matching Ship found on Ships v2 yet — click Open in Otter to search manually.'
+ message:foundMap.size?'Found '+foundMap.size+' Ship(s) via '+source+' for '+targetLabel:'Saved '+targetLabel+'. No matching Ship found on Ships v2 yet.'
  })
  }
- return send({ok:true,repoUrl,ownerName,found:foundMap.size,message:'Repo saved.'})
+ return send({ok:true,repoUrl,ownerName,found:foundMap.size,message:'Saved.'})
  }catch(e){
- return send({error:'Repo saved, but lookup failed: '+(e.message||'Ships unavailable'),repoUrl,ownerName},400)
+ return send({error:'Saved, but lookup failed: '+(e.message||'Ships unavailable'),repoUrl,ownerName},400)
  }
  }
  // Direct GitHub username save + immediate Ships API v2 fetch (bypasses 10-min auto cooldown)
@@ -680,8 +689,12 @@ export const server=createServer(async(req,res)=>{
  }
  if(path==='/request-again'){
  if(!admin||demo)return deny()
- try{await requests.reask(b.id,b.fields);return send({message:'Profile imported automatically.'})}
- catch(e){return send({error:e.message},400)}
+ try{
+ const res=await requests.reask(b.id,b.fields)
+ if(res&&res.ok===false)return send({error:res.error||'Import failed'},400)
+ const detail=res?' · '+res.customFields+' custom fields'+(res.warning?' '+res.warning:''):''
+ return send({message:'Profile refreshed'+detail})
+ }catch(e){return send({error:e.message},400)}
  }
  if(path==='/invite-preview'||path==='/invite-send'){
  if(!admin||demo)return deny()

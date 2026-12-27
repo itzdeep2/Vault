@@ -42,6 +42,21 @@ export function normalizeGithubRepo(raw){
  if(!/^[a-z0-9._-]{1,100}$/i.test(repo))return ''
  return 'https://github.com/'+owner+'/'+repo
 }
+export function parseGithubInput(raw){
+ if(typeof raw!=='string')return {repoUrl:'',username:''}
+ let s=raw.trim()
+ if(!s||/\s/.test(s))return {repoUrl:'',username:''}
+ if(/^user:/i.test(s))s=s.slice(5).trim()
+ const repoUrl=normalizeGithubRepo(s)
+ if(repoUrl)return {repoUrl,username:extractGithubFromUrl(repoUrl)}
+ const fromUrl=extractGithubFromUrl(s)
+ if(fromUrl)return {repoUrl:'',username:fromUrl}
+ const plain=s.replace(/^@+/,'')
+ if(/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(plain)&&!RESERVED_GH.has(plain.toLowerCase())){
+ return {repoUrl:'',username:plain}
+ }
+ return {repoUrl:'',username:''}
+}
 export function extractGithubFromUrl(raw){
  if(typeof raw!=='string')return ''
  let s=raw.trim()
@@ -355,6 +370,7 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  const opts=String(q.options||'details scan ships')
  const details=opts.includes('details'),share=opts.includes('ships'),scan=opts.includes('scan')
  let record
+ let scanNote=''
  if(scan&&!q.thread){
  let cursor=''
  for(let i=0;i<5;i++){
@@ -364,16 +380,22 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  cursor=r.response_metadata?.next_cursor
  if(!cursor)break
  }
- if(!q.thread)throw Error('No recent thread found in #what-is-my-slack-id')
+ if(!q.thread){
+ if(!details&&!share)throw Error('No recent thread found in #what-is-my-slack-id')
+ scanNote=' (no recent scan thread; kept saved scan)'
  }
- if(scan){
+ }
+ if(scan&&q.thread){
  let cursor='',pages=0
  do{
  const r=await slack('conversations.replies',{channel,ts:q.thread,limit:100,cursor},env.SLACK_BOT_TOKEN)
  for(const m of r.messages||[]){if(m.thread_ts!==q.thread)continue;const v=parseReply(m,id,bot);if(v&&(!record||v.ts>record.ts))record=v}
  cursor=r.response_metadata?.next_cursor
  }while(cursor&&++pages<10)
- if(!record)throw Error('No complete matching SlackScan reply')
+ if(!record){
+ if(!details&&!share)throw Error('No complete matching SlackScan reply')
+ scanNote=' (no matching scan reply; kept saved scan)'
+ }
  }
  const u=(await slack('users.info',{user:id})).user
  if(u?.id!==id||u.is_bot||u.deleted)throw Error('Invalid member')
@@ -385,7 +407,7 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  const profRes=await slack('users.profile.get',{user:id})
  if(profRes.profile)p={...p,...profRes.profile,fields:profRes.profile.fields||p.fields}
  }catch(e){
- if(String(e.message).includes('missing_scope'))fullProfileWarning=' (add users.profile:read for custom fields)'
+ fullProfileWarning=' (profile API: '+String(e.message||'failed')+')'
  }
  }
  const old=get(id)
@@ -465,12 +487,15 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  sql('DELETE FROM sync_queue WHERE id=?').run(id)
  save(m);if(m.share)queue(m)
  sql("INSERT OR REPLACE INTO invitations VALUES(?,NULL,'','approved',?,?)").run(hash(id),Date.now(),opts)
- audit({id},'Approved profile imported · '+opts+(scan&&!useScan?' (kept newer scan)':'')+fullProfileWarning)
+ const noteSuffix=(scan&&record&&!useScan?' (kept newer scan)':'')+scanNote+fullProfileWarning
+ audit({id},'Approved profile imported · '+opts+' · '+profileFields.length+' custom fields'+noteSuffix)
  db.exec('COMMIT')
+ return {ok:true,customFields:profileFields.length,channels:resolvedRefs.length,warning:(scanNote+fullProfileWarning).trim()}
  }catch(e){db.exec('ROLLBACK');throw e}
  }catch(e){
  sql("INSERT OR REPLACE INTO invitations VALUES(?,NULL,'','failed',?,?)").run(hash(id),Date.now(),String(q.options||''))
  audit({id},'Import failed · '+e.message)
+ return {ok:false,error:e.message}
  }
  }
  async function reask(id,fields){
@@ -478,7 +503,7 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  if(typeof id!=='string'||!/^U[A-Z0-9]{6,}$/.test(id))throw Error('Select an existing member')
  const selected=Array.isArray(fields)&&fields.length?fields.filter(f=>choices.includes(f)):choices
  busy=true
- try{await collect(id,{thread:'',options:[...new Set(selected)].join(' ')})}
+ try{return await collect(id,{thread:'',options:[...new Set(selected)].join(' ')})}
  finally{busy=false}
  }
  function send(key){

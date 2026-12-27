@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
-import {consent,dates,parseReply,extractProfileFields,parseChannelTokens} from './consent.mjs'
+import {consent,dates,parseReply,extractProfileFields,parseChannelTokens,parseGithubInput} from './consent.mjs'
 import {setImmediate as tick} from 'node:timers/promises'
 
 const db=new DatabaseSync(':memory:')
@@ -17,7 +17,7 @@ const c=consent({env,db,get,queue:()=>queued++,audit:()=>{},save:m=>db.prepare('
  assert.equal(opts.method,'GET','Non-GET Slack call blocked: '+method)
  assert.ok(ALLOWED.has(method),'Disallowed Slack method: '+method)
  const respond=v=>Response.json({ok:true,...v})
- if(method==='conversations.history')return respond({messages:[{user:id,ts:thread,reply_count:1},{user:id,ts:thread,reply_count:2}]})
+ if(method==='conversations.history')return respond({messages:env.noThreads?[]:[{user:id,ts:thread,reply_count:1},{user:id,ts:thread,reply_count:2}]})
  if(method==='conversations.list')return respond({channels:[{id:'C0159TSJVH8',name:'what-is-my-slack-id'},{id:'C0M8PUPU6',name:'blueprint'}],response_metadata:{next_cursor:''}})
  if(method==='conversations.info'){
  const cid=new URL(url).searchParams.get('channel')
@@ -108,4 +108,13 @@ assert.equal(afterStale.hca,'verified','Newer HCA must not be overwritten by old
 assert.equal(afterStale.pronouns,'she/her','Details must still update even when SlackScan reply is older')
 assert.equal(afterStale.links.length,0,'Manually cleared links must stay cleared')
 assert.equal(nonGetCalls,0)
-console.log('Missing scope recovery, stale-scan detail merge, manual links and zero-message verification passed')
+assert.deepEqual(parseGithubInput('https://github.com/adityarai0133-rajput'),{repoUrl:'',username:'adityarai0133-rajput'})
+assert.deepEqual(parseGithubInput('user:adityarai0133-rajput'),{repoUrl:'',username:'adityarai0133-rajput'})
+assert.deepEqual(parseGithubInput('owner/repo'),{repoUrl:'https://github.com/owner/repo',username:'owner'})
+env.noThreads=true
+const noThreadRes=await c.reask(id,['details','scan','ships'])
+env.noThreads=false
+assert.equal(noThreadRes.ok,true)
+assert.ok(noThreadRes.customFields>=3,'Custom Slack fields must still load when no recent scan thread exists')
+assert.equal(nonGetCalls,0)
+console.log('Missing scope recovery, stale-scan detail merge, no-thread profile refresh and zero-message verification passed')
