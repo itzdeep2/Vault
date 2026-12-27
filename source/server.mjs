@@ -1,4 +1,4 @@
-import {consent} from './consent.mjs'
+import {consent,safeHttps,extractGithubFromUrl,normalizeGithubRepo,isPrivateFieldLabel} from './consent.mjs'
 import {createServer} from 'node:http'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
@@ -50,11 +50,11 @@ if(demo){
  names.forEach((name,i)=>{
  const id='UDEMO00'+(i+1)
  if(i){run('INSERT INTO access VALUES(?)',id);run('INSERT INTO grants VALUES(?,?)',id,'[]')}
- save({id,name,handle:name.split(' ')[0].toLowerCase(),links:[],hca:['verified_eligible','needs_submission','verified','pending_review'][i%4],trust:['Trusted','Banned','Not shared'][i%3],share:true,updated:now()-hour*(i+1),projects:Array.from({length:1+(i*3)%5},(_,j)=>({ysws:['Blueprint','Stardance','Advent'][j%3],description:['Pocket weather station','A tiny pixel editor','Circuit journal','Custom macro pad','Cloud sketches'][j],hours:j+2,github_username:'demo-'+i}))})
+ save({id,name,handle:name.split(' ')[0].toLowerCase(),links:[],githubRepos:[],profileFields:[{id:'school',label:'School',value:'Hack High',alt:'',url:''}],channelRefs:[{id:'C0159TSJVH8',name:'what-is-my-slack-id'}],hca:['verified_eligible','needs_submission','verified','pending_review'][i%4],trust:['Trusted','Banned','Not shared'][i%3],share:true,updated:now()-hour*(i+1),projects:Array.from({length:1+(i*3)%5},(_,j)=>({ysws:['Blueprint','Stardance','Advent'][j%3],description:['Pocket weather station','A tiny pixel editor','Circuit journal','Custom macro pad','Cloud sketches'][j],hours:j+2,github_username:'demo-'+i}))})
  })
 }
 const clean=(x,n=100)=>typeof x==='string'?x.trim().slice(0,n):''
-function safe(x){try{const u=new URL(x);if(u.protocol==='https:'&&!u.username&&!u.password)return u.href}catch{}return ''}
+function safe(x){return safeHttps(x)}
 const until=id=>rows('SELECT until FROM limits WHERE id=?',id)[0]?.until||0
 const delay=(id,t)=>run('INSERT OR REPLACE INTO limits VALUES(?,?)',id,Math.max(until(id),t))
 const connected=m=>!!m?.share
@@ -64,6 +64,246 @@ const queue=m=>run('INSERT OR IGNORE INTO sync_queue VALUES (?,?,?)',m.id,m.toke
 function cleanQueue(){
  for(const entry of pending()){const m=get(entry.id);if(!connected(m)||(m.token||'')!==entry.token)dequeue(entry.id)}
 }
+
+// ---------------------------------------------------------------------------
+// Ships API v2 Sliding-Window Rate Limiter (strictly <= 50 req / 2 min)
+// Separate 'ships_rl' (HTTP 429/exhausted) from '*' (inter-sync cooldown)
+// so Steps 2/3 and manual owner lookups work inside the window.
+// ---------------------------------------------------------------------------
+const SHIPS_WINDOW_MS=120000
+const SHIPS_MAX_PER_WINDOW=50
+const shipsReqTimes=[]
+function pruneShipsWindow(){
+ const cutoff=now()-SHIPS_WINDOW_MS
+ while(shipsReqTimes.length&&shipsReqTimes[0]<=cutoff)shipsReqTimes.shift()
+}
+function hasShipsBudget(){
+ pruneShipsWindow()
+ return until('ships_rl')<=now()&&shipsReqTimes.length<SHIPS_MAX_PER_WINDOW
+}
+function shipsRetrySeconds(){
+ pruneShipsWindow()
+ const rlWait=Math.max(0,until('ships_rl')-now())
+ const winWait=shipsReqTimes.length>=SHIPS_MAX_PER_WINDOW?Math.max(0,shipsReqTimes[0]+SHIPS_WINDOW_MS-now()):0
+ return Math.ceil(Math.max(rlWait,winWait)/1000)
+}
+async function shipsFetch(endpointHref){
+ pruneShipsWindow()
+ if(until('ships_rl')>now())return {rateLimited:true,status:429}
+ if(shipsReqTimes.length>=SHIPS_MAX_PER_WINDOW){
+ const waitUntil=shipsReqTimes[0]+SHIPS_WINDOW_MS+1000
+ delay('ships_rl',waitUntil)
+ return {rateLimited:true,status:429}
+ }
+ if(shipsReqTimes.length){
+ const gap=2400-(now()-shipsReqTimes[shipsReqTimes.length-1])
+ if(gap>0&&!demo)await new Promise(r=>setTimeout(r,gap))
+ }
+ shipsReqTimes.push(now())
+ const r=await fetch(endpointHref,{signal:AbortSignal.timeout(20000),redirect:'error'})
+ if(r.status===429||r.headers.get('x-ratelimit-remaining')==='0'){
+ const wait=r.headers.get('retry-after'),reset=Number(r.headers.get('x-ratelimit-reset'))
+ const retry=wait!==null&&Number.isFinite(Number(wait))?now()+Math.max(0,Number(wait))*1000:Date.parse(wait||'')
+ const untilTs=Math.max(now()+60000,retry||0,reset>1e12?reset:reset*1000||0)
+ delay('ships_rl',untilTs)
+ delay('*',untilTs)
+ }
+ return {rateLimited:r.status===429,r,status:r.status}
+}
+
+// ---------------------------------------------------------------------------
+// Similarity Scoring & Query Generation for Ships v2 /autocomplete
+// ---------------------------------------------------------------------------
+const normAlnum=s=>String(s||'').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]/g,'')
+function diceCoeff(a,b){
+ if(!a||!b)return 0
+ if(a===b)return 1
+ if(a.length<2||b.length<2)return 0
+ const grams=new Map()
+ for(let i=0;i<a.length-1;i++){const g=a.slice(i,i+2);grams.set(g,(grams.get(g)||0)+1)}
+ let inter=0
+ for(let i=0;i<b.length-1;i++){const g=b.slice(i,i+2);const c=grams.get(g)||0;if(c>0){inter++;grams.set(g,c-1)}}
+ return (2*inter)/(a.length+b.length-2)
+}
+export function scoreGithubCandidate(candidate,m){
+ const cand=normAlnum(candidate)
+ if(!cand)return 0
+ const targets=[]
+ const h=normAlnum(m.handle)
+ if(h)targets.push({v:h,w:1.0})
+ const emailLocal=String(m.extra?.Email||'').split('@')[0]||''
+ const e=normAlnum(emailLocal)
+ if(e&&e!==h)targets.push({v:e,w:0.98})
+ const firstWord=normAlnum(String(m.name||m.extra?.['Real name']||'').split(/\s+/)[0]||'')
+ if(firstWord&&firstWord.length>=4&&firstWord!==h)targets.push({v:firstWord,w:0.78})
+ let best=0
+ for(const {v,w} of targets){
+ if(!v)continue
+ let s=0
+ if(cand===v)s=1
+ else if(Math.min(cand.length,v.length)>=6&&(cand.startsWith(v)||v.startsWith(cand))){
+ s=0.85+0.14*(Math.min(cand.length,v.length)/Math.max(cand.length,v.length))
+ }else if(Math.min(cand.length,v.length)>=6&&(cand.includes(v)||v.includes(cand))){
+ s=0.78+0.12*(Math.min(cand.length,v.length)/Math.max(cand.length,v.length))
+ }else{
+ s=diceCoeff(cand,v)*0.82
+ if(cand.startsWith(v.slice(0,4))&&v.length>=4)s=Math.max(s,0.52*diceCoeff(cand,v)+0.28)
+ }
+ best=Math.max(best,s*w)
+ }
+ return Number(Math.min(1,best).toFixed(3))
+}
+export function buildShipsQueries(m){
+ const out=[]
+ const push=q=>{
+ const t=String(q||'').trim().toLowerCase().slice(0,64)
+ if(t.length>=4&&!out.includes(t))out.push(t)
+ }
+ const rawHandle=String(m.handle||'').trim().replace(/^@/,'')
+ const firstSeg=rawHandle.split(/[._\-\s]+/)[0]||''
+ if(firstSeg.length>=4)push(firstSeg)
+ const collapsed=normAlnum(rawHandle)
+ if(collapsed.length>=4&&collapsed!==firstSeg.toLowerCase())push(collapsed)
+ const lettersOnly=firstSeg.replace(/\d+$/,'')
+ if(lettersOnly.length>=4)push(lettersOnly)
+ const nameFirst=String(m.extra?.['Real name']||m.name||'').trim().split(/\s+/)[0]||''
+ if(nameFirst.length>=4&&/^[a-z]/i.test(nameFirst))push(normAlnum(nameFirst))
+ const emailLocal=String(m.extra?.Email||'').split('@')[0]||''
+ if(emailLocal){
+ const eSeg=emailLocal.split(/[._\-\+]+/)[0]||''
+ const eNorm=normAlnum(emailLocal)
+ if(eSeg.length>=4)push(eSeg)
+ if(eNorm.length>=4)push(eNorm)
+ }
+ return out.slice(0,4)
+}
+function findProfileGithub(m){
+ if(m.githubUsername&&/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(m.githubUsername))return {username:m.githubUsername,source:'profile'}
+ for(const rUrl of m.githubRepos||[]){
+ const u=extractGithubFromUrl(rUrl)
+ if(u)return {username:u,source:'manual-repo-owner'}
+ }
+ for(const f of m.profileFields||[]){
+ const u=extractGithubFromUrl(f.url||f.value||'')
+ if(u)return {username:u,source:'profile-field'}
+ if(/git(hub|ty)/i.test(f.label||'')&&/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(f.value||''))return {username:f.value.trim(),source:'profile-field'}
+ }
+ for(const l of m.links||[]){
+ const u=extractGithubFromUrl(l.url||'')
+ if(u)return {username:u,source:'profile-link'}
+ }
+ return null
+}
+function mapShipRecord(p){
+ const approvedRaw=typeof p.approved_at==='string'?Date.parse(p.approved_at)/1000:Number(p.approved_at)
+ return {
+ id:clean(p.id),
+ stars:Number(p.github_stars??p.stars)||0,
+ ysws:clean(p.ysws||p.program?.name),
+ hours:Number(p.hours)||0,
+ description:clean(p.description||p.name,6000),
+ code_url:safe(p.code_url),
+ demo_url:safe(p.demo_url),
+ github_username:clean(p.github_username||p.author?.github_username),
+ approved_at:Number.isFinite(approvedRaw)&&approvedRaw>0?approvedRaw:null,
+ screenshot_url:safe(p.screenshot_url||p.screenshots?.[0]?.url)
+ }
+}
+async function fetchShipsByPath(pathStr,params,memberId,expectedGh,expectedToken){
+ const records=new Map()
+ let cursor='',pages=0
+ do{
+ pages++
+ if(expectedToken!==undefined&&get(memberId)?.token!==expectedToken)break
+ const endpoint=new URL('https://ships.hackclub.com/api/v2'+pathStr)
+ for(const [k,v] of Object.entries(params))if(v)endpoint.searchParams.set(k,v)
+ endpoint.searchParams.set('limit','100')
+ if(cursor)endpoint.searchParams.set('cursor',cursor)
+ const res=await shipsFetch(endpoint.href)
+ if(res.rateLimited)return {rateLimited:true,records}
+ const r=res.r
+ if(r.status===404)return {records,notFound:true}
+ if(!r.ok)throw Error('Ships HTTP '+r.status)
+ const page=await r.json()
+ if(!Array.isArray(page.data)||!page.pagination)throw Error('Invalid Ships response')
+ for(const p of page.data){
+ if(!p.id)throw Error('Missing ship id')
+ if(p.author?.slack_id&&p.author.slack_id!==memberId){
+ if(expectedGh)continue
+ throw Error('Author mismatch')
+ }
+ records.set(p.id,{...p,ysws:p.program?.name,description:p.description||p.name,screenshot_url:p.screenshots?.[0]?.url,github_username:p.author?.github_username,approved_at:p.approved_at?Date.parse(p.approved_at)/1000:null})
+ }
+ cursor=page.pagination.next_cursor
+ if(cursor&&(pages>=100||r.headers.get('x-ratelimit-remaining')==='0'))return {paused:true,records}
+ }while(cursor)
+ return {records}
+}
+// Uses documented Ships API v2 GET /api/v2/ships/lookup?code_url=...
+async function lookupShipsByRepoUrl(repoUrl){
+ const norm=normalizeGithubRepo(repoUrl)
+ if(!norm)throw Error('Enter a valid GitHub repository URL (https://github.com/owner/repo or owner/repo)')
+ const endpoint=new URL('https://ships.hackclub.com/api/v2/ships/lookup')
+ endpoint.searchParams.set('code_url',norm)
+ const res=await shipsFetch(endpoint.href)
+ if(res.rateLimited)return {rateLimited:true,repoUrl:norm,records:new Map(),exists:false}
+ const r=res.r
+ if(!r.ok)throw Error('Ships lookup HTTP '+r.status)
+ const payload=await r.json()
+ const d=payload?.data||{}
+ const records=new Map()
+ for(const p of [...(Array.isArray(d.ships)?d.ships:[]),...(Array.isArray(d.related)?d.related:[])]){
+ if(p?.id)records.set(p.id,mapShipRecord(p))
+ }
+ return {rateLimited:false,repoUrl:norm,exists:!!d.exists,records}
+}
+async function suggestGithubMatches(m){
+ const queries=buildShipsQueries(m)
+ const scored=new Map()
+ for(const q of queries){
+ if(!hasShipsBudget())return {rateLimited:true,suggestions:[...scored.values()].sort((a,b)=>b.confidence-a.confidence).slice(0,8)}
+ const url=new URL('https://ships.hackclub.com/api/v2/autocomplete')
+ url.searchParams.set('q',q)
+ url.searchParams.set('type','user')
+ url.searchParams.set('limit','10')
+ const res=await shipsFetch(url.href)
+ if(res.rateLimited)return {rateLimited:true,suggestions:[...scored.values()].sort((a,b)=>b.confidence-a.confidence).slice(0,8)}
+ if(!res.r.ok)continue
+ const data=await res.r.json()
+ for(const item of data?.data||[]){
+ if(item?.type!=='github_username'||!item.value)continue
+ const gh=String(item.value).trim()
+ const confidence=scoreGithubCandidate(gh,m)
+ const prev=scored.get(gh.toLowerCase())
+ if(!prev||confidence>prev.confidence){
+ scored.set(gh.toLowerCase(),{githubUsername:gh,ships:Number(item.ships)||0,confidence,query:q})
+ }
+ }
+ }
+ if(!scored.size&&queries.length&&hasShipsBudget()){
+ const sUrl=new URL('https://ships.hackclub.com/api/v2/search')
+ sUrl.searchParams.set('q','user:'+queries[0])
+ sUrl.searchParams.set('per_page','10')
+ const sRes=await shipsFetch(sUrl.href)
+ if(sRes.rateLimited)return {rateLimited:true,suggestions:[]}
+ if(sRes.r.ok){
+ const sData=await sRes.r.json()
+ for(const item of sData?.data||[]){
+ const gh=String(item?.author?.github_username||'').trim()
+ if(!gh)continue
+ const confidence=scoreGithubCandidate(gh,m)
+ const prev=scored.get(gh.toLowerCase())
+ if(!prev||confidence>prev.confidence){
+ scored.set(gh.toLowerCase(),{githubUsername:gh,ships:1,confidence,query:'search:'+queries[0]})
+ }else{
+ prev.ships++
+ }
+ }
+ }
+ }
+ return {suggestions:[...scored.values()].sort((a,b)=>b.confidence-a.confidence||b.ships-a.ships).slice(0,8)}
+}
+
 let active=false
 async function sync(manual,target){
  if(active)return 'Sync already running'
@@ -81,36 +321,66 @@ async function sync(manual,target){
  delay('*',now()+61000)
  delay(m.id,now()+600000)
  try{
- const records=new Map()
- let cursor='',pages=0
- do{
- if(pages++)await new Promise(resolve=>setTimeout(resolve,1300))
- if(get(m.id)?.token!==m.token)break
- const endpoint=new URL('https://ships.hackclub.com/api/v2/users/'+encodeURIComponent(m.id)+'/ships')
- endpoint.searchParams.set('limit','100')
- if(cursor)endpoint.searchParams.set('cursor',cursor)
- const r=await fetch(endpoint.href,{signal:AbortSignal.timeout(20000),redirect:'error'})
- if(r.status===429||r.headers.get('x-ratelimit-remaining')==='0'){
- const wait=r.headers.get('retry-after'),reset=Number(r.headers.get('x-ratelimit-reset'))
- const retry=wait!==null&&Number.isFinite(Number(wait))?now()+Math.max(0,Number(wait))*1000:Date.parse(wait||'')
- delay('*',Math.max(now()+60000,retry||0,reset>1e12?reset:reset*1000||0))
+ // Step 1: Direct Slack ID lookup on Ships API v2
+ const direct=await fetchShipsByPath('/users/'+encodeURIComponent(m.id)+'/ships',{},m.id,null,m.token)
+ if(direct.rateLimited){audit({id:m.id},'Ships rate limited; retry scheduled');if(ids.has(m.id))return 'Rate limited. Queue retained.';throw Error('rate_limited')}
+ if(direct.paused){queue(m);return 'Ships pagination paused. Queue retained.'}
+ let records=direct.records
+ let matchInfo={source:'slack_id',githubUsername:m.githubUsername||'',confidence:1,suggestions:m.shipsMatch?.suggestions||[],checkedAt:now()}
+
+ // Step 2a: If no ships via Slack ID, check manual/extracted GitHub repo URLs via /ships/lookup
+ if(!records.size&&Array.isArray(m.githubRepos)&&m.githubRepos.length){
+ const repoRecords=new Map()
+ for(const repoUrl of m.githubRepos.slice(0,5)){
+ if(!hasShipsBudget())break
+ const lk=await lookupShipsByRepoUrl(repoUrl)
+ if(lk.rateLimited){audit({id:m.id},'Ships rate limited during repo lookup');queue(m);return 'Rate limited. Queue retained.'}
+ for(const [rid,item] of lk.records)repoRecords.set(rid,item)
  }
- if(r.status===429){audit({id:m.id},'Ships rate limited; retry scheduled');if(ids.has(m.id))return 'Rate limited. Queue retained.';throw Error()}
- if(!r.ok)throw Error()
- const page=await r.json()
- if(!Array.isArray(page.data)||!page.pagination)throw Error()
- for(const p of page.data){
- if(!p.id||p.author?.slack_id&&p.author.slack_id!==m.id)throw Error()
- records.set(p.id,{...p,ysws:p.program?.name,description:p.description||p.name,screenshot_url:p.screenshots?.[0]?.url,github_username:p.author?.github_username,approved_at:Date.parse(p.approved_at)/1000})
+ if(repoRecords.size){
+ records=repoRecords
+ matchInfo={source:'manual-repo',githubUsername:extractGithubFromUrl(m.githubRepos[0])||m.githubUsername||'',confidence:1,suggestions:[],checkedAt:now()}
  }
- cursor=page.pagination.next_cursor
- if(cursor&&(pages>=100||r.headers.get('x-ratelimit-remaining')==='0')){queue(m);return 'Ships pagination paused. Queue retained.'}
- }while(cursor)
+ }
+
+ // Step 2b: Check GitHub username from profile, repo owner, or manual override
+ if(!records.size){
+ const ghFromProfile=findProfileGithub(m)
+ if(ghFromProfile&&hasShipsBudget()){
+ const byGh=await fetchShipsByPath('/ships',{github_username:ghFromProfile.username},m.id,ghFromProfile.username,m.token)
+ if(byGh.rateLimited){audit({id:m.id},'Ships rate limited during GitHub lookup');queue(m);return 'Rate limited. Queue retained.'}
+ if(byGh.records?.size){
+ records=byGh.records
+ matchInfo={source:ghFromProfile.source,githubUsername:ghFromProfile.username,confidence:1,suggestions:[],checkedAt:now()}
+ }
+ }
+ }
+
+ // Step 3: If still empty, run Otter-style Ships v2 /autocomplete similarity match
+ if(!records.size&&!m.manualEdits?.githubUsername&&hasShipsBudget()){
+ const sug=await suggestGithubMatches(m)
+ const best=sug.suggestions?.[0]
+ matchInfo={source:'none',githubUsername:'',confidence:best?.confidence||0,suggestions:sug.suggestions||[],checkedAt:now()}
+ if(best&&best.confidence>=0.80&&hasShipsBudget()){
+ const bySug=await fetchShipsByPath('/ships',{github_username:best.githubUsername},m.id,best.githubUsername,m.token)
+ if(bySug.rateLimited){audit({id:m.id},'Ships rate limited during similarity lookup');queue(m);return 'Rate limited. Queue retained.'}
+ if(bySug.records?.size){
+ records=bySug.records
+ matchInfo={source:'autocomplete-similar',githubUsername:best.githubUsername,confidence:best.confidence,suggestions:sug.suggestions,checkedAt:now()}
+ }
+ }
+ }
+
  const data=[...records.values()]
  const current=get(m.id)
  if(current?.share&&current.token===m.token){
- current.projects=data.map(p=>({id:clean(p.id),stars:Number(p.github_stars)||0,ysws:clean(p.ysws),hours:Number(p.hours)||0,description:clean(p.description,6000),code_url:safe(p.code_url),demo_url:safe(p.demo_url),github_username:clean(p.github_username),approved_at:Number(p.approved_at)||null,screenshot_url:safe(p.screenshot_url)}))
- current.updated=now();current.error=false;save(current);count++;audit({id:m.id},'Ships sync completed · '+current.projects.length+' projects')
+ current.projects=data.map(mapShipRecord)
+ current.shipsMatch=matchInfo
+ if(matchInfo.githubUsername&&!current.githubUsername&&!current.manualEdits?.githubUsername){
+ current.githubUsername=matchInfo.githubUsername
+ }
+ current.updated=now();current.error=false;save(current);count++
+ audit({id:m.id},'Ships sync completed · '+current.projects.length+' projects ('+matchInfo.source+(matchInfo.githubUsername?' @'+matchInfo.githubUsername:'')+')')
  }
  }catch{failed++;audit({id:m.id},'Ships sync failed; previous snapshot retained');const c=get(m.id);if(c?.share&&c.token===m.token){c.error=true;save(c)}}
  dequeue(m.id)
@@ -136,6 +406,7 @@ if(!demo&&env.SLACK_APP_TOKEN&&env.SLACK_TEAM_ID){
  start()
 }
 const auth='https://auth.hackclub.com/oauth/',redirect_uri=origin+'/auth/callback',client_id=env.CLIENT_ID
+const workspaceUrl=safeHttps(env.SLACK_WORKSPACE_URL||'https://hackclub.enterprise.slack.com')||'https://hackclub.enterprise.slack.com'
 const cookie=demo?'vault':'__Host-vault'
 const assets={'/flag.png':'flag.png','/':'index.html','/app.js':'app.js','/style.css':'style.css'}
 export const server=createServer(async(req,res)=>{
@@ -145,7 +416,7 @@ export const server=createServer(async(req,res)=>{
  res.setHeader('X-Content-Type-Options','nosniff')
  res.setHeader('X-Frame-Options','DENY')
  res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=(), payment=()')
- res.setHeader('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
+ res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' https://avatars.slack-edge.com https://secure.gravatar.com data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
  res.setHeader('X-Robots-Tag','noindex, nofollow, noarchive');res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer')
  const send=(obj,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(obj))}
  const go=to=>{res.writeHead(302,{Location:to});res.end()}
@@ -195,19 +466,20 @@ export const server=createServer(async(req,res)=>{
  if(path==='/api'&&req.method==='GET'){
  const flags=permissions(u),can=x=>flags.includes(x)
  const people=list().filter(m=>m.id===u.id||can('directory')).map(row=>{
- const {id,name,handle,bio,links,hca,trust,share,projects,updated,error,replyTs}=row
- const m={id,name,handle,bio,links,hca,trust,share,projects,updated,error,replyTs}
+ const {id,name,handle,bio,pronouns,statusText,statusEmoji,tz,avatar,startDate,githubUsername,githubRepos,links,profileFields,channelRefs,hca,trust,share,projects,updated,error,replyTs,shipsMatch}=row
+ const m={id,name,handle,bio,pronouns:pronouns||'',statusText:statusText||'',statusEmoji:statusEmoji||'',tz:tz||'',avatar:safe(avatar||''),startDate:startDate||'',githubUsername:githubUsername||'',githubRepos:Array.isArray(githubRepos)?githubRepos:[],links:links||[],profileFields:(profileFields||[]).filter(f=>!isPrivateFieldLabel(f?.label)),channelRefs:channelRefs||[],hca,trust,share,projects:projects||[],updated,error,replyTs,shipsMatch:shipsMatch||null}
  if(m.id===u.id||admin)m.extra=row.extra||{}
  if(m.id!==u.id){
  delete m.replyTs
- if(!can('projects')){m.projects=[];m.updated=0;m.error=false;m.share=false}
+ if(!can('projects')){m.projects=[];m.updated=0;m.error=false;m.share=false;m.shipsMatch=null;m.githubRepos=[]}
  if(!can('status')){m.trust=m.hca='Not shared'}
  }
  return m
  })
  cleanQueue()
- return send({admin,flags,demo,expiresAt:s?.end,sessionHours:sessionHours(),id:u.id,hca:u.hca,connected:true,people,invites:admin?requests.status():undefined,
- syncState:{ownQueued:pending().some(e=>e.id===u.id),...(can('sync')?{queued:pending().length,connected:list().filter(connected).length,active,next:until('*')}: {})},
+ pruneShipsWindow()
+ return send({admin,flags,demo,workspaceUrl,expiresAt:s?.end,sessionHours:sessionHours(),id:u.id,hca:u.hca,connected:true,people,invites:admin?requests.status():undefined,
+ syncState:{ownQueued:pending().some(e=>e.id===u.id),...(can('sync')?{queued:pending().length,connected:list().filter(connected).length,active,next:until('*'),shipsWindowUsed:shipsReqTimes.length,shipsWindowLimit:SHIPS_MAX_PER_WINDOW}: {})},
  labels:can('status')?Object.fromEntries(rows('SELECT * FROM labels').map(r=>[r.key,r.label])):{},
  keys:admin?keys():[],grants:admin?Object.fromEntries(rows('SELECT * FROM grants').map(r=>[r.key,JSON.parse(r.flags)])):{},
  audit:admin?rows('SELECT * FROM audit ORDER BY rowid DESC LIMIT 20'):[]})
@@ -215,10 +487,194 @@ export const server=createServer(async(req,res)=>{
  if(req.method!=='POST'||req.headers.origin!==origin||req.headers['content-type']!=='application/json')return deny()
  let body=''
  req.setEncoding('utf8')
- for await(const chunk of req){body+=chunk;if(body.length>16000)return deny()}
+ for await(const chunk of req){body+=chunk;if(body.length>64000)return deny()}
  const b=JSON.parse(body)
  if(!allowed(u)||(!demo&&(sessions.get(sid)!==s||!valid(s))))return deny()
  if(s)s.last=now()
+ if(path==='/member-update'){
+ if(!admin)return deny()
+ const id=clean(b.id,40).toUpperCase()
+ if(!/^U[A-Z0-9]{6,}$/.test(id))return send({error:'Invalid Slack ID'},400)
+ const prev=get(id)
+ if(!prev)return send({error:'Member not found'},404)
+ const next={...prev,manualEdits:{...(prev.manualEdits||{})}}
+ const editStr=(k,max)=>{if(Object.hasOwn(b,k)&&typeof b[k]==='string'){next[k]=clean(b[k],max);next.manualEdits[k]=true}}
+ editStr('name',60);editStr('handle',40);editStr('bio',280);editStr('pronouns',60);editStr('tz',80)
+ if(!next.name||!next.handle)return send({error:'Display name and username are required'},400)
+ if(Object.hasOwn(b,'hca')&&typeof b.hca==='string')next.hca=clean(b.hca,60)||'Not shared'
+ if(Object.hasOwn(b,'trust')&&typeof b.trust==='string')next.trust=clean(b.trust,60)||'Not shared'
+ if(Object.hasOwn(b,'githubUsername')){
+ const gh=clean(b.githubUsername,40).replace(/^@/,'')
+ if(gh&&!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(gh))return send({error:'Enter a valid GitHub username'},400)
+ next.githubUsername=gh
+ next.manualEdits.githubUsername=!!gh
+ }
+ if(Array.isArray(b.githubRepos)){
+ const cleanedRepos=[]
+ const seenR=new Set()
+ for(const raw of b.githubRepos.slice(0,20)){
+ const t=String(raw||'').trim()
+ if(!t)continue
+ const norm=normalizeGithubRepo(t)
+ if(!norm)return send({error:'Invalid GitHub repository: '+t.slice(0,60)},400)
+ if(!seenR.has(norm.toLowerCase())){seenR.add(norm.toLowerCase());cleanedRepos.push(norm)}
+ }
+ next.githubRepos=cleanedRepos
+ next.manualEdits.githubRepos=true
+ if(!next.githubUsername&&cleanedRepos.length){
+ next.githubUsername=extractGithubFromUrl(cleanedRepos[0])
+ }
+ }
+ if(Array.isArray(b.links)){
+ const links=b.links.slice(0,30).map(l=>({title:clean(l?.title,80),url:safe(l?.url)}))
+ if(links.some(l=>!l.title||!l.url))return send({error:'Each link needs a title and HTTPS URL'},400)
+ next.links=links
+ next.manualEdits.links=true
+ }
+ if(Array.isArray(b.profileFields)){
+ const cleaned=[]
+ for(const f of b.profileFields.slice(0,60)){
+ const label=clean(f?.label,120)
+ const value=clean(f?.value,500)
+ const alt=clean(f?.alt,160)
+ const rawUrl=typeof f?.url==='string'?f.url.trim():''
+ const url=rawUrl?safe(rawUrl):''
+ if(rawUrl&&!url)return send({error:'Custom field URLs must start with https://'},400)
+ if(!label||(!value&&!url&&!alt))continue
+ cleaned.push({id:clean(f?.id,60)||('custom_'+cleaned.length+'_'+label.toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,16)),label,value,alt,url,manual:true})
+ }
+ next.profileFields=cleaned
+ }
+ if(b.extra&&typeof b.extra==='object'){
+ const ex={...(prev.extra||{})}
+ for(const k of ['Real name','Email','Joined','NDA','Start Date','Phone']){
+ if(Object.hasOwn(b.extra,k)&&typeof b.extra[k]==='string')ex[k]=clean(b.extra[k],254)
+ }
+ next.extra=ex
+ }
+ if(Object.hasOwn(b,'share'))next.share=b.share===true
+ save(next)
+ audit(u,'Edited profile · '+id+(next.githubUsername?' (@'+next.githubUsername+')':''))
+ return send({ok:true,message:'Member profile updated.'})
+ }
+ // Manual GitHub repository save + immediate Ships API v2 lookup (/ships/lookup + owner fallback)
+ if(path==='/ships-lookup-repo'){
+ if(!admin)return deny()
+ const id=clean(b.id,40).toUpperCase()
+ if(!/^U[A-Z0-9]{6,}$/.test(id))return send({error:'Invalid Slack ID'},400)
+ const m=get(id)
+ if(!m)return send({error:'Member not found'},404)
+ const repoUrl=normalizeGithubRepo(b.repoUrl||'')
+ if(!repoUrl)return send({error:'Enter a valid GitHub repository URL (https://github.com/owner/repo or owner/repo).'},400)
+ const ownerName=extractGithubFromUrl(repoUrl)
+ const prevRepos=Array.isArray(m.githubRepos)?m.githubRepos:[]
+ const nextRepos=[repoUrl,...prevRepos.filter(x=>x.toLowerCase()!==repoUrl.toLowerCase())].slice(0,20)
+ m.githubRepos=nextRepos
+ m.manualEdits={...(m.manualEdits||{}),githubRepos:true}
+ if(!m.githubUsername&&ownerName)m.githubUsername=ownerName
+ m.share=true
+ save(m)
+ if(!hasShipsBudget()){
+ const waitSec=shipsRetrySeconds()
+ return send({error:'Repo saved, but Ships rate limit reached (50 req / 2 min). Retry in '+waitSec+'s.',repoUrl,ownerName},429)
+ }
+ try{
+ const lk=await lookupShipsByRepoUrl(repoUrl)
+ if(lk.rateLimited)return send({error:'Repo saved, but Ships returned 429. Retry in '+shipsRetrySeconds()+'s.',repoUrl,ownerName},429)
+ let foundMap=lk.records
+ let source='manual-repo'
+ if(!foundMap.size&&ownerName&&hasShipsBudget()){
+ const byOwner=await fetchShipsByPath('/ships',{github_username:ownerName},id,ownerName,m.token)
+ if(byOwner.rateLimited)return send({error:'Repo saved, but Ships returned 429. Retry in '+shipsRetrySeconds()+'s.',repoUrl,ownerName},429)
+ if(byOwner.records?.size){
+ for(const [rid,item] of byOwner.records)foundMap.set(rid,mapShipRecord(item))
+ source='manual-repo-owner'
+ }
+ }
+ const latest=get(id)
+ if(latest){
+ const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||Math.random(),p]))
+ for(const [rid,item] of foundMap)merged.set(rid,item)
+ latest.projects=[...merged.values()]
+ latest.shipsMatch={
+ source:foundMap.size?source:'none',
+ githubUsername:ownerName||latest.githubUsername||'',
+ confidence:foundMap.size?1:0,
+ lastRepoUrl:repoUrl,
+ suggestions:latest.shipsMatch?.suggestions||[],
+ checkedAt:now()
+ }
+ latest.updated=now();latest.error=false
+ save(latest)
+ audit(u,'Manual repo lookup · '+id+' · '+foundMap.size+' ships ('+repoUrl+')')
+ return send({
+ ok:true,
+ repoUrl,
+ ownerName,
+ found:foundMap.size,
+ totalProjects:latest.projects.length,
+ message:foundMap.size?'Found '+foundMap.size+' Ship(s) via '+source+' for '+repoUrl:'Repo saved. No matching Ship found on Ships v2 yet — click Open in Otter to search manually.'
+ })
+ }
+ return send({ok:true,repoUrl,ownerName,found:foundMap.size,message:'Repo saved.'})
+ }catch(e){
+ return send({error:'Repo saved, but lookup failed: '+(e.message||'Ships unavailable'),repoUrl,ownerName},400)
+ }
+ }
+ // Direct GitHub username save + immediate Ships API v2 fetch (bypasses 10-min auto cooldown)
+ if(path==='/ships-lookup-gh'){
+ if(!admin)return deny()
+ const id=clean(b.id,40).toUpperCase()
+ if(!/^U[A-Z0-9]{6,}$/.test(id))return send({error:'Invalid Slack ID'},400)
+ const m=get(id)
+ if(!m)return send({error:'Member not found'},404)
+ const gh=clean(b.githubUsername,40).replace(/^@/,'')
+ if(!gh||!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(gh))return send({error:'Enter a valid GitHub username'},400)
+ m.githubUsername=gh
+ m.manualEdits={...(m.manualEdits||{}),githubUsername:true}
+ m.share=true
+ save(m)
+ if(!hasShipsBudget()){
+ return send({error:'GitHub saved, but Ships rate limit reached (50 req / 2 min). Retry in '+shipsRetrySeconds()+'s.'},429)
+ }
+ try{
+ const res=await fetchShipsByPath('/ships',{github_username:gh},id,gh,m.token)
+ if(res.rateLimited)return send({error:'GitHub saved, but Ships returned 429. Retry in '+shipsRetrySeconds()+'s.'},429)
+ const latest=get(id)
+ if(latest){
+ const projects=[...res.records.values()].map(mapShipRecord)
+ latest.projects=projects
+ latest.shipsMatch={source:projects.length?'manual-gh':'none',githubUsername:gh,confidence:projects.length?1:0,suggestions:latest.shipsMatch?.suggestions||[],checkedAt:now()}
+ latest.updated=now();latest.error=false
+ save(latest)
+ audit(u,'Manual GitHub lookup · '+id+' @'+gh+' · '+projects.length+' ships')
+ return send({ok:true,found:projects.length,message:'Found '+projects.length+' Ship(s) for @'+gh})
+ }
+ return send({ok:true,found:0,message:'GitHub saved.'})
+ }catch(e){
+ return send({error:'GitHub saved, but lookup failed: '+(e.message||'Ships unavailable')},400)
+ }
+ }
+ if(path==='/resolve-channels'){
+ if(!admin||demo)return deny()
+ try{
+ const res=await requests.resolveMemberChannels(clean(b.id,40).toUpperCase())
+ return send({ok:true,message:'Resolved '+res.resolved+' of '+res.total+' channels',...res})
+ }catch(e){return send({error:e.message},400)}
+ }
+ if(path==='/ships-suggest'){
+ if(!admin)return deny()
+ const id=clean(b.id,40).toUpperCase()
+ if(!/^U[A-Z0-9]{6,}$/.test(id))return send({error:'Invalid Slack ID'},400)
+ const m=get(id)
+ if(!m)return send({error:'Member not found'},404)
+ try{
+ const res=await suggestGithubMatches(m)
+ m.shipsMatch={...(m.shipsMatch||{}),suggestions:res.suggestions,checkedAt:now()}
+ save(m)
+ return send({ok:true,suggestions:res.suggestions,rateLimited:!!res.rateLimited})
+ }catch(e){return send({error:e.message||'Suggestion lookup failed'},400)}
+ }
  if(path==='/request-again'){
  if(!admin||demo)return deny()
  try{await requests.reask(b.id,b.fields);return send({message:'Profile imported automatically.'})}
@@ -262,7 +718,7 @@ export const server=createServer(async(req,res)=>{
  replyTs=ts
  }
  const keep=share&&prev?.share
- save({id:u.id,replyTs,...(b.retain===true&&prev?.extra?{extra:prev.extra}:{}),grant:binding(allowed({id:u.id})?u.id:u.email),name,handle,bio:clean(b.bio,280),hca:b.status?u.hca:'Not shared',trust:clean(b.trust,50)||'Not shared',links,share,token:uid(),projects:keep?prev.projects:[],updated:keep?prev.updated:0})
+ save({...(prev||{}),id:u.id,replyTs,...(b.retain===true&&prev?.extra?{extra:prev.extra}:{}),grant:binding(allowed({id:u.id})?u.id:u.email),name,handle,bio:clean(b.bio,280),hca:b.status?u.hca:'Not shared',trust:clean(b.trust,50)||'Not shared',links,share,token:uid(),projects:keep?prev.projects:[],updated:keep?prev.updated:0})
  audit(u,b.source?'Own SlackScan preview published':'Own profile published')
  }else if(path==='/sync-own'){
  const m=get(u.id)
@@ -280,8 +736,13 @@ export const server=createServer(async(req,res)=>{
  return send({message:message+' · '+pending().length+' remaining in queue'})
  }else if(path==='/sync'){
  if(!permissions(u).includes('sync'))return deny()
- audit(u,'Requested Ships sync')
- return send({message:await sync(true)})
+ const targetId=admin&&typeof b.id==='string'&&/^U[A-Z0-9]{6,}$/.test(b.id)?b.id:undefined
+ if(targetId){
+ const tm=get(targetId)
+ if(tm)queue(tm)
+ }
+ audit(u,targetId?'Requested Ships sync · '+targetId:'Requested Ships sync')
+ return send({message:await sync(true,targetId)})
  }
  else if(path==='/label'){
  if(!permissions(u).includes('categories'))return deny()

@@ -25,9 +25,10 @@
       "bot": [
         "commands",
         "channels:history",
+        "channels:read",
         "users:read",
         "users:read.email",
-        "channels:read"
+        "users.profile:read"
       ]
     }
   },

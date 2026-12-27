@@ -20,10 +20,15 @@ process.chdir(mkdtempSync(tmpdir()+'/vault-'))
 const origin='https://vault.example',owner='UOWNER01',member='UMEMBER1'
 Object.assign(process.env,{ORIGIN:origin,ADMIN_SLACK_ID:owner,CLIENT_ID:'fake',CLIENT_SECRET:'fake',SHIPS_UMEMBER1:'mock',PORT:'0'})
 let who=owner,verified=true,calls=0,rateLimited=false
+let mockRepoMode=false
 global.fetch=async url=>{
  if(url.endsWith('/token'))return Response.json({access_token:'dummy'})
  if(url.endsWith('/userinfo'))return Response.json({sub:who,slack_id:who,email:'member@example.org',email_verified:verified,verification_status:'needs_submission'})
- assert(url.includes('/api/v2/users/UMEMBER1/ships?'));calls++
+ if(mockRepoMode&&url.includes('/api/v2/ships/lookup?')){
+ assert(url.includes(encodeURIComponent('https://github.com/demo-user/cool-app')))
+ return Response.json({data:{exists:true,code_url:'https://github.com/demo-user/cool-app',canonical_code_url:'github.com/demo-user/cool-app',ships:[{id:'recABC123456',name:'cool-app',description:'Manual repo hit',program:{name:'Stardance'},code_url:'https://github.com/demo-user/cool-app',hours:9,author:{slack_id:null,github_username:'demo-user'}}],related:[]}})
+ }
+ assert(url.includes('/api/v2/users/UMEMBER1/ships?')||url.includes('/api/v2/ships?')||url.includes('/api/v2/autocomplete?'));calls++
  if(rateLimited)return new Response('',{status:429,headers:{'retry-after':'900'}})
  return Response.json({data:[{id:'ship1',description:'Test ship',code_url:'javascript:alert(1)',hours:3,author:{slack_id:member}}],pagination:{next_cursor:null}})
 }
@@ -210,5 +215,48 @@ try{
  await vm.runInContext('checkSession()',ctx)
  assert.equal(vm.runInContext('d',ctx),null)
  console.log('Temporary network interruption and actual session denial passed')
+
+ // New tests: verbatim custom fields, pencil edit icon, member-update, Ships similarity matching
+ const {scoreGithubCandidate,buildShipsQueries}=await import('./server.mjs')
+ const sim=scoreGithubCandidate('demo-user-sketch',{handle:'demo.user',name:'Demo',extra:{Email:'demo.user@example.org'}})
+ assert.ok(sim>=0.85,'Expected high similarity, got '+sim)
+ const qs=buildShipsQueries({handle:'demo.user',name:'Demo',extra:{Email:'demo.user@example.org'}})
+ assert.ok(qs.includes('demo'))
+ await call('/publish',settingsMember,b)
+ const memberEditRes=await call('/member-update',settingsAdmin,{
+ id:member,name:'Test',handle:'test.handle',pronouns:'she/her',githubUsername:'demo-user-sketch',
+ links:[{title:'Portfolio',url:'https://example.org'}],
+ profileFields:[{label:'gitty gitty',value:'my git',url:'https://github.com/demo-user-sketch'},{label:'School',value:'Example School',url:''}]
+ })
+ assert.equal(memberEditRes.status,200)
+ const badEdit=await call('/member-update',settingsAdmin,{id:member,name:'Test',handle:'test',profileFields:[{label:'bad',value:'x',url:'javascript:alert(1)'}]})
+ assert.equal(badEdit.status,400)
+ const nonAdminEdit=await call('/member-update',settingsMember,{id:member,name:'Hack',handle:'hack'})
+ assert.equal(nonAdminEdit.status,403)
+ const afterEdit=(await call('/api',settingsAdmin)).data.people.find(p=>p.id===member)
+ assert.equal(afterEdit.pronouns,'she/her')
+ assert.equal(afterEdit.githubUsername,'demo-user-sketch')
+ assert.equal(afterEdit.profileFields[0].label,'gitty gitty')
+ assert.equal(afterEdit.profileFields[0].url,'https://github.com/demo-user-sketch')
+ vm.runInContext("d={...fixture,admin:true,demo:false};view(d.people[0])",ctx)
+ assert.match(vm.runInContext("modal.innerHTML",ctx),/data-do="edit /)
+ // Manual repo lookup + Otter link + security checks
+ mockRepoMode=true
+ const badRepo=await call('/ships-lookup-repo',settingsAdmin,{id:member,repoUrl:'javascript:alert(1)'})
+ assert.equal(badRepo.status,400)
+ const deniedRepo=await call('/ships-lookup-repo',settingsMember,{id:member,repoUrl:'demo-user/cool-app'})
+ assert.equal(deniedRepo.status,403)
+ const goodRepo=await call('/ships-lookup-repo',settingsAdmin,{id:member,repoUrl:'demo-user/cool-app'})
+ assert.equal(goodRepo.status,200)
+ assert.equal(goodRepo.data.found,1)
+ const repoUpdated=(await call('/api',settingsAdmin)).data.people.find(p=>p.id===member)
+ assert.ok(repoUpdated.githubRepos.includes('https://github.com/demo-user/cool-app'))
+ assert.ok(repoUpdated.projects.some(p=>p.id==='recABC123456'&&p.description==='Manual repo hit'))
+ ctx.repoFix=repoUpdated
+ vm.runInContext("d={...fixture,admin:true,demo:false};view(repoFix)",ctx)
+ assert.match(vm.runInContext("modal.innerHTML",ctx),/search\.shymike\.dev\/project\/recABC123456/)
+ assert.match(vm.runInContext("modal.innerHTML",ctx),/data-do="repo-lookup /)
+ mockRepoMode=false
+ console.log('Custom fields, pencil edit, manual repo lookup, Otter links and Ships similarity checks passed')
  console.log('Mock integration and filter checks passed')
 }finally{server.close()}

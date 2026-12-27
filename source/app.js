@@ -23,10 +23,10 @@ async function post(path,b={}){
  const r=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
  const data=await r.json()
  if(r.status===401)return location.reload()
- if(!r.ok){if(path.startsWith('sync'))render();return note(data.error||'Please sign in again')}
- if(path==='logout')return location.reload()
- note(data.message||'Changes saved');await load()
- }catch{if(path.startsWith('sync')&&d)render();note('Connection failed. Retry when the service is available.')}
+ if(!r.ok){if(path.startsWith('sync'))render();note(data.error||'Please sign in again');return false}
+ if(path==='logout'){location.reload();return true}
+ note(data.message||'Changes saved');await load();return true
+ }catch{if(path.startsWith('sync')&&d)render();note('Connection failed. Retry when the service is available.');return false}
 }
 function pages(){
  return [...d.flags.includes('directory')?['Directory','Individual Lookup']:[],...d.flags.includes('projects')?['Projects']:[],'My profile','JSON Import','SlackScan Import','Ships Sync',...d.admin?['Auto Import','Activity History','Access Control']:[],...d.flags.includes('categories')?['Categories']:[],'Settings',...d.demo?[]:['Sign out']]
@@ -161,7 +161,7 @@ function parseOwnJson(raw,id){
 function syncPanel(){
  const q=d.syncState||{}
  if(!d.flags.includes('sync'))return ''
- return '<section class="sync-panel"><div><h3>Ships synchronisation</h3><p>'+Number(q.connected||0)+' connected · '+Number(q.queued||0)+' queued'+(q.active?' · Running':'')+(q.next>Date.now()?' · Next request after '+esc(date(q.next)):'')+'</p></div><div class="row">'+btn('Refresh status','refresh')+btn('Queue all shared projects','sync-all','primary')+'</div></section>'
+ return '<section class="sync-panel"><div><h3>Ships synchronisation</h3><p>'+Number(q.connected||0)+' connected · '+Number(q.queued||0)+' queued · '+Number(q.shipsWindowUsed||0)+'/'+Number(q.shipsWindowLimit||50)+' req (2 min window)'+(q.active?' · Running':'')+(q.next>Date.now()?' · Next request after '+esc(date(q.next)):'')+'</p></div><div class="row">'+btn('Refresh status','refresh')+btn('Queue all shared projects','sync-all','primary')+'</div></section>'
 }
 function projectsPage(){
  const all=d.people.flatMap(m=>m.projects.map(p=>({...p,m})))
@@ -202,25 +202,124 @@ function table(){
  const matches=d.people.filter(m=>[m.id,m.name,m.handle,m.bio,...m.projects.flatMap(p=>[p.description,p.ysws,p.github_username])].join(' ').toLowerCase().includes(search.trim().replace(/^@/,'').toLowerCase())&&Object.keys(filters).every(f=>!filters[f].length||filters[f].includes(group(m,f))))
  const sort=$('#sort').value
  matches.sort((a,b)=>sort==='Most projects'?b.projects.length-a.projects.length:sort==='Last sync'?b.updated-a.updated:a.name.localeCompare(b.name))
- $('tbody').innerHTML=matches.map(m=>'<tr data-do="view '+m.id+'"><td><button class="person"><span class="avatar">'+esc(m.name.split(/\s+/).map(s=>s[0]).join('').slice(0,2))+'</span><span>'+esc(m.name)+'<small>@'+esc(m.handle)+'</small></span></button></td><td>'+tag(m,'hca')+'</td><td>'+tag(m,'trust')+'</td><td>'+m.projects.length+'</td><td class="muted">'+(m.error?'Retry pending':m.share?date(m.updated):'Off')+'</td><td>›</td></tr>').join('')
+ $('tbody').innerHTML=matches.map(m=>'<tr data-do="view '+m.id+'"><td><button class="person"><span class="avatar">'+esc(m.name.split(/\s+/).map(s=>s[0]).join('').slice(0,2))+'</span><span>'+esc(m.name)+'<small>@'+esc(m.handle)+(m.githubUsername?' · gh/'+esc(m.githubUsername):'')+'</small></span></button></td><td>'+tag(m,'hca')+'</td><td>'+tag(m,'trust')+'</td><td>'+m.projects.length+'</td><td class="muted">'+(m.error?'Retry pending':m.share?date(m.updated):'Off')+'</td><td class="row-actions">'+(d.admin?'<button type="button" class="icon-btn" title="Edit profile" aria-label="Edit '+esc(m.name)+'" data-do="edit '+m.id+'">✎</button>':'')+'<span>›</span></td></tr>').join('')
  $('#count').textContent=matches.length+' of '+d.people.length+' members'+(matches.length?'':' · No matches')+'   ·   '+Object.values(filters).flat().length+' filters selected'
 }
-function repos(projects){
+function repos(projects,manualRepos=[]){
  const found=new Map()
- for(const p of projects){
- if(!p.code_url)continue
- let u;try{u=new URL(p.code_url)}catch{continue}
+ const add=raw=>{
+ if(!raw)return
+ let u;try{u=new URL(raw)}catch{return}
+ if(u.protocol!=='https:'||!['github.com','www.github.com'].includes(u.hostname.toLowerCase()))return
  const [owner,repo]=u.pathname.split('/').slice(1,3)
- if(u.hostname!=='github.com'||!owner||!repo)continue
- const name=owner+'/'+repo
- found.set(name,'https://github.com/'+name)
+ if(!owner||!repo)return
+ const cleanRepo=repo.replace(/\.git$/i,'')
+ const name=owner+'/'+cleanRepo
+ found.set(name.toLowerCase(),{name,url:'https://github.com/'+name})
  }
- return found.size?'<h3>GitHub repositories</h3><div class="repos">'+[...found].map(([name,url])=>link(name,url)).join('')+'</div>':''
+ for(const r of manualRepos||[])add(r)
+ for(const p of projects||[])add(p.code_url)
+ return found.size?'<h3>GitHub repositories</h3><div class="repos">'+[...found.values()].map(({name,url})=>link(name,url)).join('')+'</div>':''
+}
+function otterProjectLink(id){
+ return /^rec[A-Za-z0-9]+$/i.test(id||'')?link('Otter','https://search.shymike.dev/project/'+encodeURIComponent(id)):''
+}
+function otterSearchQuery(m){
+ if(m.githubRepos?.length){
+ try{const parts=new URL(m.githubRepos[0]).pathname.split('/').filter(Boolean);if(parts.length>=2)return parts[1].replace(/\.git$/i,'')}catch{}
+ }
+ if(m.githubUsername)return m.githubUsername
+ return String(m.handle||m.name||'').replace(/^@/,'')
+}
+function channelLinkHtml(ch){
+ const ws=/^https:\/\//i.test(d?.workspaceUrl||'')?d.workspaceUrl.replace(/\/+$/,''):'https://hackclub.enterprise.slack.com'
+ const id=String(ch?.id||'').trim()
+ const name=String(ch?.name||'').replace(/^#/,'').trim()
+ const label='#'+(name||id)
+ if(id&&/^[CGD][A-Z0-9]{6,}$/.test(id)){
+ return '<a class="ch-pill" rel="noopener noreferrer" target="_blank" href="'+esc(ws+'/archives/'+id)+'">'+esc(label)+'</a>'
+ }
+ return name?'<span class="ch-pill">'+esc(label)+'</span>':''
+}
+function renderChannels(m){
+ const refs=Array.isArray(m.channelRefs)&&m.channelRefs.length?m.channelRefs:String(m.extra?.['Seen in']||'').split(/,\s*/).filter(Boolean).map(tok=>{
+ const clean=tok.replace(/^#/,'').trim()
+ return /^[CG][A-Z0-9]{7,}$/.test(clean)?{id:clean,name:''}:{id:'',name:clean}
+ })
+ if(!refs.length)return ''
+ const unresolved=refs.filter(c=>c.id&&!c.name).length
+ const header='<div class="row spread"><b>Seen in ('+refs.length+(m.extra?.['Reported channel count']?' / reported '+esc(m.extra['Reported channel count']):'')+')</b>'+(d.admin&&!d.demo&&unresolved?'<button type="button" class="mini-btn" data-do="resolve-ch '+m.id+'">Resolve '+unresolved+' IDs</button>':'')+'</div>'
+ return '<article>'+header+'<div class="ch-list">'+refs.map(channelLinkHtml).join(' ')+'</div></article>'
+}
+function renderProfileFields(m){
+ const fields=Array.isArray(m.profileFields)?m.profileFields:[]
+ if(!fields.length&&!d.admin)return ''
+ const head='<div class="row spread"><h3>About me / Custom fields ('+fields.length+')</h3>'+(d.admin?'<button type="button" class="icon-btn" title="Edit custom fields" aria-label="Edit custom fields" data-do="edit '+m.id+'">✎ Edit</button>':'')+'</div>'
+ const body=fields.length?fields.map(f=>'<div class="kv-row"><span class="kv-label">'+esc(f.label)+(f.manual?' <em class="tag mini">edited</em>':'')+'</span><span class="kv-val">'+(f.url?link(f.value||f.alt||f.url,f.url)+(f.value&&f.alt&&f.value!==f.alt?' <small>'+esc(f.alt)+'</small>':''):esc(f.value||f.alt))+'</span></div>').join(''):'<p class="muted">No custom Slack fields saved yet. Refresh member data (with users.profile:read) or click ✎ Edit.</p>'
+ return '<section class="box kv-box">'+head+body+'</section>'
 }
 function view(m){
- modal.innerHTML='<div class="eye">Restricted / Member file</div><div class="row spread"><h2>'+esc(m.name)+'</h2>'+btn('Close','close')+'</div><p>@'+esc(m.handle)+' · '+m.id+'</p><p>'+esc(m.bio)+'</p><div class="row">HCA '+tag(m,'hca')+' Shared trust '+tag(m,'trust')+'</div><br><div class="row">'+m.links.map(l=>link(l.title,l.url)).join(' ')+'</div><br>'+repos(m.projects)+'<h3>Ships history ('+m.projects.length+')</h3>'+m.projects.map(p=>'<article><b>'+esc(p.ysws)+'</b> · '+Number(p.stars||0)+' GitHub stars · '+p.hours+' h '+(p.approved_at?' · '+date(p.approved_at*1000):'')+'<p>'+esc(p.description)+'</p><div class="row">'+[link('Code',p.code_url),link('Demo',p.demo_url),link('Screenshot',p.screenshot_url),/^[a-z0-9-]+$/i.test(p.github_username)?link('@'+p.github_username,'https://github.com/'+p.github_username):''].join(' ')+'</div></article>').join('')
- if(m.extra)modal.insertAdjacentHTML('beforeend',Object.entries(m.extra).filter(([,v])=>v).map(([k,v])=>'<article><b>'+esc(k)+'</b><p>'+esc(v)+'</p></article>').join(''))
- if(d.admin&&!d.demo)modal.insertAdjacentHTML('beforeend','<section class="box"><h3>Refresh member data</h3><p>Automatically re-import selected fields without sending a Slack DM.</p>'+[['details','Slack details including email and bio'],['scan','Latest SlackScan reply (HCA, trust, NDA, Seen in channels)'],['ships','Ships projects and repository refresh']].map(([key,label])=>'<p><label><input type="checkbox" name="askField" value="'+key+'" checked> '+label+'</label></p>').join('')+btn('Refresh now','reask '+m.id)+'<p id="askResult" role="status"></p></section>')
+ const editBtn=d.admin?'<button type="button" class="icon-btn" title="Edit profile" aria-label="Edit profile" data-do="edit '+m.id+'">✎</button>':''
+ const metaParts=[m.pronouns,m.tz,m.startDate?'Started '+m.startDate:''].filter(Boolean)
+ const ghBadge=m.githubUsername&&/^[a-z0-9-]+$/i.test(m.githubUsername)?link('github.com/'+m.githubUsername,'https://github.com/'+m.githubUsername):''
+ const shipsNote=m.shipsMatch?.source&&m.shipsMatch.source!=='none'?'<small class="muted">Ships match: '+esc(m.shipsMatch.source)+(m.shipsMatch.confidence<1?' ('+Math.round(m.shipsMatch.confidence*100)+'%)':'')+'</small>':''
+ const sugHtml=d.admin&&!m.projects.length&&m.shipsMatch?.suggestions?.length?'<div class="sug-box"><small>Similar GitHub usernames on Ships:</small><div class="row">'+m.shipsMatch.suggestions.slice(0,5).map(s=>'<button type="button" class="mini-btn" data-do="set-gh '+m.id+' '+esc(s.githubUsername)+'">@'+esc(s.githubUsername)+' ('+s.ships+' ships · '+Math.round(s.confidence*100)+'%)</button>').join('')+'</div></div>':''
+ const otterQ=otterSearchQuery(m)
+ const manualRepoHtml=d.admin?'<section class="box kv-box"><div class="row spread"><h3>Manual GitHub Repository (Ships &amp; Otter)</h3><span class="muted"><= 50 req / 2 min</span></div><p class="muted">Paste a repo URL or <code>owner/repo</code> to save it, look it up on Ships v2, or copy the query for Otter.</p><div class="row"><input class="grow" id="manual-repo" maxlength="200" placeholder="https://github.com/owner/repo or owner/repo" value="'+esc(m.githubRepos?.[0]||'')+'"><button type="button" class="primary mini-btn" data-do="repo-lookup '+m.id+'">Save &amp; search Ships</button><button type="button" class="mini-btn" data-do="copy-otter '+esc(otterQ)+'">Copy Otter query</button><a class="btn-link mini-btn" rel="noopener noreferrer" target="_blank" href="https://search.shymike.dev/">Open Otter ↗</a></div></section>':''
+ modal.innerHTML='<div class="eye">Restricted / Member file</div><div class="row spread"><div class="row"><h2>'+esc(m.name)+'</h2>'+editBtn+'</div>'+btn('Close','close')+'</div><p>@'+esc(m.handle)+' · '+m.id+(ghBadge?' · '+ghBadge:'')+'</p>'+(metaParts.length?'<p class="muted">'+esc(metaParts.join(' · '))+'</p>':'')+(m.statusText?'<p class="status-line">'+esc((m.statusEmoji?m.statusEmoji+' ':'')+m.statusText)+'</p>':'')+(m.bio?'<p>'+esc(m.bio)+'</p>':'')+'<div class="row">HCA '+tag(m,'hca')+' Shared trust '+tag(m,'trust')+'</div><br><div class="row">'+(m.links||[]).map(l=>link(l.title,l.url)).join(' ')+'</div><br>'+renderProfileFields(m)+repos(m.projects,m.githubRepos)+'<h3>Ships history ('+m.projects.length+')</h3>'+shipsNote+sugHtml+manualRepoHtml+m.projects.map(p=>'<article><b>'+esc(p.ysws)+'</b> · '+Number(p.stars||0)+' GitHub stars · '+p.hours+' h '+(p.approved_at?' · '+date(p.approved_at*1000):'')+'<p>'+esc(p.description)+'</p><div class="row">'+[link('Code',p.code_url),link('Demo',p.demo_url),link('Screenshot',p.screenshot_url),otterProjectLink(p.id),/^[a-z0-9-]+$/i.test(p.github_username)?link('@'+p.github_username,'https://github.com/'+p.github_username):''].join(' ')+'</div></article>').join('')
+ if(m.extra){
+ const otherExtra=Object.entries(m.extra).filter(([k,v])=>v&&k!=='Seen in'&&k!=='Reported channel count')
+ if(otherExtra.length)modal.insertAdjacentHTML('beforeend',otherExtra.map(([k,v])=>'<article><b>'+esc(k)+'</b><p>'+esc(v)+'</p></article>').join(''))
+ const chHtml=renderChannels(m)
+ if(chHtml)modal.insertAdjacentHTML('beforeend',chHtml)
+ }else{
+ const chHtml=renderChannels(m)
+ if(chHtml)modal.insertAdjacentHTML('beforeend',chHtml)
+ }
+ if(d.admin&&!d.demo)modal.insertAdjacentHTML('beforeend','<section class="box"><h3>Refresh member data</h3><p>Automatically re-import selected fields without sending a Slack DM.</p>'+[['details','Slack details including custom About me fields, email and bio'],['scan','Latest SlackScan reply (HCA, trust, NDA, Seen in channels)'],['ships','Ships projects and repository refresh']].map(([key,label])=>'<p><label><input type="checkbox" name="askField" value="'+key+'" checked> '+label+'</label></p>').join('')+'<div class="row">'+btn('Refresh now','reask '+m.id)+btn('Find similar GitHub on Ships','ships-suggest '+m.id)+'</div><p id="askResult" role="status"></p></section>')
+ modal.showModal()
+}
+function editFieldRowHtml(f={}){
+ return '<div class="field-edit-row"><input type="hidden" name="fId" value="'+esc(f.id||'')+'"><input name="fLabel" maxlength="120" placeholder="Field name (e.g. gitty gitty)" value="'+esc(f.label||'')+'"><input name="fValue" maxlength="500" placeholder="Text value" value="'+esc(f.value||'')+'"><input name="fUrl" maxlength="400" placeholder="https://link (optional)" value="'+esc(f.url||'')+'"><button type="button" class="danger mini-btn" data-do="rm-field">×</button></div>'
+}
+function editMember(m){
+ if(!d.admin)return
+ const ex=m.extra||{}
+ const fields=Array.isArray(m.profileFields)?m.profileFields:[]
+ modal.innerHTML='<div class="eye">Owner / Edit member file</div><div class="row spread"><h2>Edit '+esc(m.name)+'</h2>'+btn('Cancel','view '+m.id)+'</div><p class="muted">'+esc(m.id)+' · Custom field names are stored verbatim (e.g. "gitty gitty").</p><form id="editform"><div class="row"><label class="grow">Display name<input name="name" required maxlength="60" value="'+esc(m.name)+'"></label><label class="grow">Username<input name="handle" required maxlength="40" value="'+esc(m.handle)+'"></label></div><div class="row"><label class="grow">Pronouns<input name="pronouns" maxlength="60" value="'+esc(m.pronouns)+'"></label><label class="grow">GitHub username (Ships fallback)<input name="githubUsername" maxlength="40" placeholder="himakshibg2011-sketch" value="'+esc(m.githubUsername)+'"></label></div><label>Bio<textarea name="bio" rows="2" maxlength="280">'+esc(m.bio)+'</textarea></label><div class="row"><label class="grow">HCA status<input name="hca" maxlength="60" value="'+esc(m.hca)+'"></label><label class="grow">Shared trust<input name="trust" maxlength="60" value="'+esc(m.trust)+'"></label></div><div class="row"><label class="grow">Real name<input name="realName" maxlength="100" value="'+esc(ex['Real name']||'')+'"></label><label class="grow">Email (owner-only)<input name="email" maxlength="254" value="'+esc(ex.Email||'')+'"></label></div><div class="row"><label class="grow">Joined<input name="joined" maxlength="80" value="'+esc(ex.Joined||'')+'"></label><label class="grow">NDA<input name="nda" maxlength="60" value="'+esc(ex.NDA||'')+'"></label></div><label>GitHub repositories (https://github.com/owner/repo or owner/repo, one per line)<textarea name="githubRepos" rows="2" placeholder="owner/repo">'+esc((m.githubRepos||[]).join('\n'))+'</textarea></label><label>Links (Title | https://url, one per line)<textarea name="links" rows="3">'+esc((m.links||[]).map(l=>l.title+' | '+l.url).join('\n'))+'</textarea></label><h3>Custom Profile Fields</h3><div id="editfields">'+fields.map(editFieldRowHtml).join('')+'</div><p><button type="button" class="mini-btn" data-do="add-field">+ Add custom field</button></p><div class="row"><button class="primary">Save changes</button>'+btn('Cancel','view '+m.id)+'</div></form>'
+ $('#editform').onsubmit=async e=>{
+ e.preventDefault()
+ const fd=new FormData(e.target)
+ const ids=e.target.querySelectorAll('input[name=fId]')
+ const labels=e.target.querySelectorAll('input[name=fLabel]')
+ const vals=e.target.querySelectorAll('input[name=fValue]')
+ const urls=e.target.querySelectorAll('input[name=fUrl]')
+ const profileFields=[]
+ for(let i=0;i<labels.length;i++){
+ const idVal=ids[i]?.value.trim()||''
+ const label=labels[i].value.trim(),value=vals[i].value.trim(),url=urls[i].value.trim()
+ if(label&&(value||url))profileFields.push({...(idVal?{id:idVal}:{}),label,value,url})
+ }
+ const links=String(fd.get('links')||'').split('\n').filter(x=>x.trim()).map(line=>{
+ const idx=line.indexOf('|')
+ return idx>-1?{title:line.slice(0,idx).trim(),url:line.slice(idx+1).trim()}:{title:line.trim(),url:line.trim()}
+ })
+ const savedOk=await post('member-update',{
+ id:m.id,
+ name:fd.get('name'),
+ handle:fd.get('handle'),
+ pronouns:fd.get('pronouns'),
+ bio:fd.get('bio'),
+ githubUsername:fd.get('githubUsername'),
+ hca:fd.get('hca'),
+ trust:fd.get('trust'),
+ githubRepos:String(fd.get('githubRepos')||'').split('\n').map(x=>x.trim()).filter(Boolean),
+ links,
+ profileFields,
+ extra:{'Real name':fd.get('realName'),Email:fd.get('email'),Joined:fd.get('joined'),NDA:fd.get('nda')}
+ })
+ if(savedOk){const updated=d?.people?.find(x=>x.id===m.id);if(updated)view(updated)}
+ }
  modal.showModal()
 }
 function checkRange(from,to,ts){
@@ -343,6 +442,14 @@ document.onclick=async e=>{
  el.disabled=true;modal.close();return post('request-again',{id:arg,fields})
  }
  if(cmd==='view'){const m=d.people.find(m=>m.id===arg);if(m)view(m)}
+ if(cmd==='edit'){const m=d.people.find(m=>m.id===arg);if(m)editMember(m)}
+ if(cmd==='add-field'){const box=$('#editfields');if(box)box.insertAdjacentHTML('beforeend',editFieldRowHtml({}))}
+ if(cmd==='rm-field'){el.closest('.field-edit-row')?.remove()}
+ if(cmd==='resolve-ch'){el.disabled=true;el.textContent='Resolving…';const ok=await post('resolve-channels',{id:arg});if(!ok){el.disabled=false;el.textContent='Resolve IDs';return};const u=d?.people?.find(x=>x.id===arg);if(u)view(u)}
+ if(cmd==='ships-suggest'){el.disabled=true;el.textContent='Searching…';try{const r=await fetch('/ships-suggest',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:arg})});const j=await r.json();if(!r.ok)note(j.error||'Search failed');else{note((j.suggestions?.length||0)+' suggestions found'+(j.rateLimited?' (rate limit reached)':''))};await load();const u=d?.people?.find(x=>x.id===arg);if(u)view(u)}catch{note('Request failed')}}
+ if(cmd==='set-gh'){const [mid,gh]=args;el.disabled=true;el.textContent='Searching…';const ok=await post('ships-lookup-gh',{id:mid,githubUsername:gh});if(!ok){el.disabled=false;el.textContent='@'+gh;return};const u=d?.people?.find(x=>x.id===mid);if(u)view(u)}
+ if(cmd==='repo-lookup'){const repoUrl=($('#manual-repo')?.value||'').trim();if(!repoUrl){note('Enter a GitHub repository URL or owner/repo.');return};el.disabled=true;el.textContent='Searching…';const ok=await post('ships-lookup-repo',{id:arg,repoUrl});if(!ok){el.disabled=false;el.textContent='Save & search Ships';return};const u=d?.people?.find(x=>x.id===arg);if(u)view(u)}
+ if(cmd==='copy-otter'){try{await navigator.clipboard.writeText(arg);note('Copied for Otter: '+arg)}catch{note('Otter query: '+arg)}}
  if(cmd==='close')modal.close()
  if(cmd==='label')post('label',{key:arg,label:el.previousElementSibling.value})
  if(cmd==='lock'&&confirm('Sign out all other browser sessions?'))post('lock')

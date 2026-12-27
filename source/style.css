@@ -145,3 +145,25 @@ button,input,textarea,select,summary,th{background:#0b1221;border-color:#344259}
 a,.person small,#jsonresult,#result{color:#7ed6ff}tbody tr:hover,button:hover,summary:hover{background:#19263c}
 #mode,.avatar{color:#8de8cf;border-color:#305050}.stats>div:after{display:none}
 article{overflow-wrap:anywhere}nav{flex-shrink:0}
+
+/* Profile edit pencil, custom fields, clickable channel pills & Ships match chips */
+.row-actions{display:flex;gap:8px;align-items:center;justify-content:flex-end}
+.icon-btn{padding:4px 8px;font-size:13px;line-height:1.2;border:1px solid #3c4d69;background:#0e1729;color:#ffbf62}
+.icon-btn:hover{background:#23314d;color:#fff}
+.mini-btn{padding:5px 9px;font-size:11px;line-height:1.3}
+.ch-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.ch-pill{display:inline-block;padding:3px 8px;font:11px var(--mono);border:1px solid #2e425e;background:#0e182a;color:#7ed6ff;text-decoration:none}
+.ch-pill:hover{border-color:#7ed6ff;text-decoration:none;background:#192a46}
+.kv-box{margin:14px 0;padding:14px 16px}
+.kv-row{display:flex;gap:12px;justify-content:space-between;padding:8px 0;border-top:1px solid var(--line);font-size:13px}
+.kv-row:first-of-type{margin-top:6px}
+.kv-label{color:#a4afc2;font:600 11px var(--mono);min-width:130px;flex:0 0 36%}
+.kv-val{color:#f9fafc;text-align:right;overflow-wrap:anywhere;flex:1}
+.tag.mini{font-size:9px;padding:1px 4px;margin-left:4px;vertical-align:middle}
+.status-line{color:#9ed9c5;font-size:13px}
+.sug-box{margin:8px 0 14px;padding:10px;border:1px dashed #3e5273;background:#0b1322}
+.sug-box .row{margin-top:6px;gap:6px}
+.field-edit-row{display:grid;grid-template-columns:1fr 1.2fr 1.2fr auto;gap:6px;margin-bottom:8px;align-items:center}
+@media(max-width:610px){.field-edit-row{grid-template-columns:1fr}.kv-row{flex-direction:column;gap:2px}.kv-val{text-align:left}}
+.btn-link{display:inline-flex;align-items:center;padding:5px 9px;font:600 11px var(--mono);border:1px solid #3c4d69;background:#0e1729;color:#7ed6ff;text-decoration:none}
+.btn-link:hover{background:#1d2e4d;text-decoration:none}
