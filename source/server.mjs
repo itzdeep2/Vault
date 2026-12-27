@@ -221,14 +221,14 @@ export const server=createServer(async(req,res)=>{
  if(s)s.last=now()
  if(path==='/request-again'){
  if(!admin||demo)return deny()
- try{await requests.reask(b.id,b.fields);return send({message:'Permission request sent. Waiting for the member.'})}
+ try{await requests.reask(b.id,b.fields);return send({message:'Profile imported automatically.'})}
  catch(e){return send({error:e.message},400)}
  }
  if(path==='/invite-preview'||path==='/invite-send'){
  if(!admin||demo)return deny()
  try{
  if(path==='/invite-preview')return send(await requests.preview(b))
- requests.send(b.key);return send({message:'Invitation job started. Refresh for progress.'})
+ requests.send(b.key);return send({message:'Automatic import started. Refresh for progress.'})
  }catch(e){return send({error:e.message},400)}
  }
  if(path==='/logout'){

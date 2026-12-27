@@ -220,7 +220,7 @@ function repos(projects){
 function view(m){
  modal.innerHTML='<div class="eye">Restricted / Member file</div><div class="row spread"><h2>'+esc(m.name)+'</h2>'+btn('Close','close')+'</div><p>@'+esc(m.handle)+' · '+m.id+'</p><p>'+esc(m.bio)+'</p><div class="row">HCA '+tag(m,'hca')+' Shared trust '+tag(m,'trust')+'</div><br><div class="row">'+m.links.map(l=>link(l.title,l.url)).join(' ')+'</div><br>'+repos(m.projects)+'<h3>Ships history ('+m.projects.length+')</h3>'+m.projects.map(p=>'<article><b>'+esc(p.ysws)+'</b> · '+Number(p.stars||0)+' GitHub stars · '+p.hours+' h '+(p.approved_at?' · '+date(p.approved_at*1000):'')+'<p>'+esc(p.description)+'</p><div class="row">'+[link('Code',p.code_url),link('Demo',p.demo_url),link('Screenshot',p.screenshot_url),/^[a-z0-9-]+$/i.test(p.github_username)?link('@'+p.github_username,'https://github.com/'+p.github_username):''].join(' ')+'</div></article>').join('')
  if(m.extra)modal.insertAdjacentHTML('beforeend',Object.entries(m.extra).filter(([,v])=>v).map(([k,v])=>'<article><b>'+esc(k)+'</b><p>'+esc(v)+'</p></article>').join(''))
- if(d.admin&&!d.demo)modal.insertAdjacentHTML('beforeend','<section class="box"><h3>Request permission again</h3><p>Choose what to request. The member decides what to share. Approval replaces their profile and clears omitted fields.</p>'+[['details','Slack details including email and bio'],['scan','Own SlackScan reply including HCA, trust, NDA and visible channel labels'],['ships','Ships projects and repository refresh']].map(([key,label])=>'<p><label><input type="checkbox" name="askField" value="'+key+'"> '+label+'</label></p>').join('')+btn('Request permission again','reask '+m.id)+'<p id="askResult" role="status"></p></section>')
+ if(d.admin&&!d.demo)modal.insertAdjacentHTML('beforeend','<section class="box"><h3>Refresh member data</h3><p>Automatically re-import selected fields without sending a Slack DM.</p>'+[['details','Slack details including email and bio'],['scan','Latest SlackScan reply (HCA, trust, NDA, Seen in channels)'],['ships','Ships projects and repository refresh']].map(([key,label])=>'<p><label><input type="checkbox" name="askField" value="'+key+'" checked> '+label+'</label></p>').join('')+btn('Refresh now','reask '+m.id)+'<p id="askResult" role="status"></p></section>')
  modal.showModal()
 }
 function checkRange(from,to,ts){
@@ -339,8 +339,7 @@ document.onclick=async e=>{
  if(cmd==='reset'){search='';filters={hca:[],trust:[]};render()}
  if(cmd==='reask'){
  const fields=Array.from(modal.querySelectorAll('input[name=askField]:checked'),i=>i.value)
- if(!fields.length){$('#askResult').textContent='Select at least one permission.';return}
- if(!confirm('Send a Slack DM to '+arg+' asking for '+fields.join(', ')+'?'))return
+ if(!fields.length){$('#askResult').textContent='Select at least one field.';return}
  el.disabled=true;modal.close();return post('request-again',{id:arg,fields})
  }
  if(cmd==='view'){const m=d.people.find(m=>m.id===arg);if(m)view(m)}
