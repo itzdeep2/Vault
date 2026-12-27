@@ -29,7 +29,7 @@ async function post(path,b={}){
  }catch{if(path.startsWith('sync')&&d)render();note('Connection failed. Retry when the service is available.')}
 }
 function pages(){
- return [...d.flags.includes('directory')?['Directory','Individual Lookup']:[],...d.flags.includes('projects')?['Projects']:[],'My profile','JSON Import','SlackScan Import','Ships Sync',...d.admin?['Consent requests','Activity History','Access Control']:[],...d.flags.includes('categories')?['Categories']:[],'Settings',...d.demo?[]:['Sign out']]
+ return [...d.flags.includes('directory')?['Directory','Individual Lookup']:[],...d.flags.includes('projects')?['Projects']:[],'My profile','JSON Import','SlackScan Import','Ships Sync',...d.admin?['Auto Import','Activity History','Access Control']:[],...d.flags.includes('categories')?['Categories']:[],'Settings',...d.demo?[]:['Sign out']]
 }
 function render(){
  main.onchange=null
@@ -43,7 +43,7 @@ function render(){
  else if(page==='Individual Lookup')lookupPage()
  else if(page==='Ships Sync')shipsPage()
  else if(page==='Activity History')activityPage()
- else if(page==='Consent requests')invitationPage()
+ else if(page==='Auto Import')invitationPage()
  else if(page==='Settings')settingsPage()
  else admin()
 }
@@ -57,7 +57,7 @@ function lookupPage(){
  e.preventDefault()
  const matches=matchSharedRecord($('#lookup').value,d.people)
  $('#lookupresults').innerHTML=matches.map(m=>'<article class="row spread"><div><b>'+esc(m.name)+'</b><small>@'+esc(m.handle)+' · '+esc(m.id)+'</small></div>'+btn('Open shared record','view '+m.id)+'</article>').join('')||'<p>No matching shared profile.</p>'
- if(d.admin){$('#lookupresults').insertAdjacentHTML('beforeend',btn('Request consent','request-consent'))}
+ if(d.admin){$('#lookupresults').insertAdjacentHTML('beforeend',btn('Auto import','request-consent'))}
  }
 }
 function contactsFromJSON(text){
@@ -82,7 +82,7 @@ function paintDelivery(){
 }
 let checking=false
 async function refreshDelivery(){
- if(checking||page!=='Consent requests'||!d?.admin||document.hidden)return
+ if(checking||page!=='Auto Import'||!d?.admin||document.hidden)return
  checking=true
  const previous=d
  try{
@@ -90,13 +90,13 @@ async function refreshDelivery(){
  if(r.status===401)return lockScreen()
  if(!r.ok)throw Error()
  const current=await r.json()
- if(previous!==d||page!=='Consent requests')return
+ if(previous!==d||page!=='Auto Import')return
  if(!current.admin||current.id!==previous.id)return lockScreen()
  d=current;paintDelivery()
- }catch{if(page==='Consent requests'&&$('#delivery'))$('#delivery').textContent='Status unavailable. Retrying…'}finally{checking=false}
+ }catch{if(page==='Auto Import'&&$('#delivery'))$('#delivery').textContent='Status unavailable. Retrying…'}finally{checking=false}
 }
 function invitationPage(){
- main.innerHTML=`<div class="eye">Owner / Slack</div><h1>Consent requests</h1><section class="box"><p>Preview up to 20 recent thread authors per batch. A preview sends nothing. Each person can decline or approve for 48 hours. No replies are read before approval.</p><form><div class="row"><label>From · IST<input id="startinvite" placeholder="DD/MM/YY"></label><label>Through · IST<input id="endinvite" placeholder="DD/MM/YY"></label></div><label>Or send one direct request instead<input id="targetinvite" placeholder="Slack ID, shared name or @handle"></label><label>Optional local contacts JSON<input id="contacts" type="file" accept=".json,application/json"></label><small>Username and Slack ID pairs stay in this tab. Choose one recipient and verify the ID before sending.</small><label>Choose recipient<select id="contactpick"><option value="">Select a contact</option></select></label><button class="primary">Preview recipients</button></form><article id="sendpanel" role="status"></article><div id="delivery" aria-live="polite"></div>${btn('Refresh progress','delivery-refresh')}</section>`
+ main.innerHTML=`<div class="eye">Owner / Slack</div><h1>Auto Import</h1><section class="box"><p>Preview up to 50 recent thread authors per batch from #what-is-my-slack-id. Zero Slack messages or DMs are sent during preview or import.</p><form><div class="row"><label>From · IST<input id="startinvite" placeholder="DD/MM/YY"></label><label>Through · IST<input id="endinvite" placeholder="DD/MM/YY"></label></div><label>Or send one direct request instead<input id="targetinvite" placeholder="Slack ID, shared name or @handle"></label><label>Optional local contacts JSON<input id="contacts" type="file" accept=".json,application/json"></label><small>Username and Slack ID pairs stay in this tab. Choose one recipient and verify the ID before sending.</small><label>Choose recipient<select id="contactpick"><option value="">Select a contact</option></select></label><button class="primary">Preview recipients</button></form><article id="sendpanel" role="status"></article><div id="delivery" aria-live="polite"></div>${btn('Refresh progress','delivery-refresh')}</section>`
  const form=$('form'),panel=$('#sendpanel')
  paintDelivery()
  let contacts=[]
@@ -129,10 +129,10 @@ function invitationPage(){
  const r=await fetch('/invite-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({from:$('#startinvite').value.trim(),to:$('#endinvite').value.trim(),target:chosen})})
  const result=await r.json()
  if(current!==revision)return
- panel.textContent=r.ok?(result.count?(result.target?'Confirm Slack ID '+result.target+' ':result.count+' eligible recipients. '):'No eligible recipients. Check pending requests, opt-outs and the 30-day cooldown.'):result.error||'Sign in again.'
+ panel.textContent=r.ok?(result.count?(result.target?'Confirm Slack ID '+result.target+' ':result.count+' eligible recipients. '):'No matching thread authors found for those dates.'):result.error||'Sign in again.'
  if(result.count){
- const b=document.createElement('button');b.textContent='Send '+result.count+' requests';panel.append(b)
- b.onclick=()=>{if(confirm('Send these Slack invitations now?')){b.disabled=true;post('invite-send',{key:result.key})}}
+ const b=document.createElement('button');b.textContent='Import '+result.count+' profiles';panel.append(b)
+ b.onclick=()=>{if(confirm('Import these profiles now? No Slack messages or DMs will be sent.')){b.disabled=true;post('invite-send',{key:result.key})}}
  }
  }catch(e){panel.textContent=e.message||'Preview failed. Try again.'}
  }
@@ -335,7 +335,7 @@ document.onclick=async e=>{
  const el=e.target.closest('[data-do]');if(!el)return
  const [cmd,...args]=el.dataset.do.split(' '),arg=args.join(' ')
  if(cmd==='page'){if(arg==='Sign out')return post('logout');page=arg;render()}
- if(cmd==='request-consent'){const q=$('#lookup').value;page='Consent requests';render();$('#targetinvite').value=q}
+ if(cmd==='request-consent'){const q=$('#lookup').value;page='Auto Import';render();$('#targetinvite').value=q}
  if(cmd==='reset'){search='';filters={hca:[],trust:[]};render()}
  if(cmd==='reask'){
  const fields=Array.from(modal.querySelectorAll('input[name=askField]:checked'),i=>i.value)

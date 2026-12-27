@@ -35,15 +35,16 @@ export function consent({db,env,get,save,queue,audit,request=fetch,sleep=ms=>new
  const sql=q=>db.prepare(q)
  let draft=null,busy=false,progress='Idle',next=0
  const ready=()=>!!(env.SLACK_BOT_TOKEN&&env.SLACK_APP_TOKEN&&env.SLACK_TEAM_ID)
+ const READ_ONLY_METHODS=new Set(['conversations.history','conversations.replies','users.info'])
  async function slack(method,args,token=env.SLACK_BOT_TOKEN){
- const read=!method.startsWith('chat.')
+ if(!READ_ONLY_METHODS.has(method))throw Error('Blocked non-read Slack method: '+method)
  for(let i=0;i<3;i++){
  const wait=Math.max(0,next-Date.now());next=Math.max(next,Date.now())+1300
  if(wait)await sleep(wait)
- const r=await request('https://slack.com/api/'+method+(read?'?'+new URLSearchParams(args):''),{method:read?'GET':'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:read?undefined:JSON.stringify(args),redirect:'error',signal:AbortSignal.timeout(20000)})
+ const r=await request('https://slack.com/api/'+method+'?'+new URLSearchParams(args),{method:'GET',headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(20000)})
  if(r.status===429){next=Date.now()+1000*Math.max(1,Number(r.headers.get('retry-after'))||60);continue}
  const data=await r.json()
- if(data.error==='missing_scope')throw Error('missing_scope · '+method+' needs '+(method==='users.info'?'users:read':read?'channels:history':'chat:write')+' · reinstall Slack app')
+ if(data.error==='missing_scope')throw Error('missing_scope · '+method+' needs '+(method==='users.info'?'users:read':'channels:history')+' · reinstall Slack app')
  if(!r.ok||!data.ok)throw Error(['missing_scope','not_in_channel','invalid_auth','not_allowed_token_type','channel_not_found'].includes(data.error)?data.error:'Slack request failed')
  return data
  }
@@ -160,6 +161,5 @@ export function consent({db,env,get,save,queue,audit,request=fetch,sleep=ms=>new
  const events=sql("SELECT at,actor,action FROM audit WHERE action LIKE 'Approved profile imported%' OR action LIKE 'Import failed%' ORDER BY rowid DESC LIMIT 10").all()
  return {ready:ready(),busy,progress,counts,events}
  }
- const feedback=(channel,user,text)=>slack('chat.postEphemeral',{channel,user,text})
- return {preview,send,reask,answer,leave,status,feedback}
+ return {preview,send,reask,answer,leave,status}
 }

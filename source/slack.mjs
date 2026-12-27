@@ -10,7 +10,7 @@ export function command(body,ctx){
  }
  if(action==='status')return lookup(id)?'Your profile is shared. Use /vault leave to remove it.':'You have no shared profile.'
  if(action==='join confirm'){
-   if(!canJoin(id))return 'Ask the owner for a Slack ID invitation or use your verified email on the website.'
+   if(!canJoin(id))return 'Ask the owner to add your Slack ID or verified email in Access Control.'
    if(lookup(id))return 'Already shared. Edit your profile on the website.'
    const handle=String(body.user_name||id).trim().slice(0,40)||id
    publish({id,handle,name:handle,hca:'Not shared',trust:'Not shared',links:[],share:false,projects:[],updated:0})

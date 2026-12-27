@@ -126,7 +126,7 @@ if(!demo&&env.SLACK_APP_TOKEN&&env.SLACK_TEAM_ID){
  const start=()=>connect(env.SLACK_APP_TOKEN,{
    origin,team:env.SLACK_TEAM_ID,lookup:get,canJoin:id=>allowed({id}),
    publish:m=>save({...m,grant:binding(m.id),token:uid()}),
-   remove:requests.leave,feedback:requests.feedback,answer:requests.answer,
+   remove:requests.leave,answer:requests.answer,
    once:(key,fn)=>{
      if(!key)return 'Invalid command.'
      run('DELETE FROM receipts WHERE expiry<?',now())

@@ -81,9 +81,9 @@ try{
  data.people.push({...data.people[0],trust:'Trusted'},{...data.people[0],hca:'unknown'})
  ctx.fixture=data
  vm.runInContext("d=fixture;modal.insertAdjacentHTML=(_,html)=>modal.innerHTML+=html;modal.showModal=()=>{};view(d.people[0])",ctx)
- assert.doesNotMatch(vm.runInContext("modal.innerHTML",ctx),/Request permission again/)
+ assert.doesNotMatch(vm.runInContext("modal.innerHTML",ctx),/Refresh member data/)
  vm.runInContext("d={...fixture,admin:true,demo:false};view(d.people[0])",ctx)
- assert.match(vm.runInContext("modal.innerHTML",ctx),/Request permission again/)
+ assert.match(vm.runInContext("modal.innerHTML",ctx),/Refresh member data/)
  assert.equal((await call('/request-again',user,{id:member,fields:['scan']})).status,403)
  console.log('Owner control rendering and non-owner denial passed')
  vm.runInContext("d=fixture;filters={hca:['needs_submission'],trust:['Banned']};render()",ctx)
