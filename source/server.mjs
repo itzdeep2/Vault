@@ -25,7 +25,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS grants(key TEXT PRIMARY KEY, flags TEXT);
 CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, expiry INTEGER);
 CREATE TABLE IF NOT EXISTS audit(at INTEGER, actor TEXT, action TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER);
-CREATE TABLE IF NOT EXISTS sync_queue(id TEXT PRIMARY KEY, token TEXT, requested INTEGER);`)
+CREATE TABLE IF NOT EXISTS sync_queue(id TEXT PRIMARY KEY, token TEXT, requested INTEGER);
+CREATE TABLE IF NOT EXISTS bulk_queue(id TEXT PRIMARY KEY, username TEXT, state TEXT DEFAULT 'pending', error TEXT DEFAULT '', attempts INTEGER DEFAULT 0, updated INTEGER);
+CREATE INDEX IF NOT EXISTS idx_bulk_state ON bulk_queue(state);`)
+// Reset any interrupted bulk jobs back to pending after restart.
+run("UPDATE bulk_queue SET state='pending' WHERE state='processing'")
 // Legacy invitations are suspended until the owner reviews them.
 const permissions=u=>u.id===owner?rights:JSON.parse(rows('SELECT flags FROM grants WHERE key IN (?,?) ORDER BY key=? DESC LIMIT 1',u.id,u.email||'',u.id)[0]?.flags||'[]')
 const audit=(u,action)=>{
@@ -528,6 +532,199 @@ async function sync(manual,target){
 }
 const requests=consent({db,env,get,save,queue,audit})
 setInterval(()=>sync(false).catch(()=>console.error('Sync failed')),65000).unref()
+
+// ---------------------------------------------------------------------------
+// Bulk JSON Import Queue (up to 20 MB, resumable, read-only Slack + Ships v2)
+// ---------------------------------------------------------------------------
+const BULK_MAX_BYTES=20*1024*1024
+const BULK_ALLOWED_OPTS=['details','scan','ships']
+function getSettingStr(key,fallback){
+ return String(rows('SELECT value FROM settings WHERE key=?',key)[0]?.value||fallback)
+}
+function getBulkOptions(){
+ const raw=getSettingStr('bulkOptions','details,ships')
+ const parsed=raw.split(',').map(s=>s.trim()).filter(s=>BULK_ALLOWED_OPTS.includes(s))
+ return parsed.length?parsed:['details','ships']
+}
+function isBulkPaused(){
+ return Number(rows("SELECT value FROM settings WHERE key='bulkPaused'")[0]?.value||0)===1
+}
+function setBulkPaused(paused){
+ run('INSERT OR REPLACE INTO settings VALUES(?,?)','bulkPaused',paused?1:0)
+}
+function setBulkOptions(opts){
+ const cleanOpts=BULK_ALLOWED_OPTS.filter(o=>Array.isArray(opts)&&opts.includes(o))
+ if(!cleanOpts.length)throw Error('Select at least one import field.')
+ run('INSERT OR REPLACE INTO settings VALUES(?,?)','bulkOptions',cleanOpts.join(','))
+ return cleanOpts
+}
+let bulkRunning=false,bulkBackoffUntil=0,bulkLastError='',bulkDoneSession=0,bulkStartedAt=0
+function estimateSecPerUser(opts){
+ let sec=2.6
+ if(opts.includes('scan'))sec+=6.5
+ if(opts.includes('ships'))sec+=2.4
+ return sec
+}
+function bulkStatus(){
+ const counts=Object.fromEntries(rows('SELECT state,COUNT(*) AS n FROM bulk_queue GROUP BY state').map(r=>[r.state,Number(r.n)||0]))
+ const pendingCount=counts.pending||0
+ const processingCount=counts.processing||0
+ const opts=getBulkOptions()
+ let secPerUser=estimateSecPerUser(opts)
+ if(bulkDoneSession>=3&&bulkStartedAt>0){
+ const measured=(now()-bulkStartedAt)/1000/bulkDoneSession
+ if(Number.isFinite(measured)&&measured>=1.5&&measured<=60)secPerUser=measured
+ }
+ const etaSeconds=Math.round((pendingCount+processingCount)*secPerUser)
+ return {
+ pending:pendingCount,
+ processing:processingCount,
+ done:counts.done||0,
+ failed:counts.failed||0,
+ skipped:counts.skipped||0,
+ total:pendingCount+processingCount+(counts.done||0)+(counts.failed||0)+(counts.skipped||0),
+ paused:isBulkPaused(),
+ busy:bulkRunning,
+ ready:requests.isReady(),
+ options:opts,
+ secPerUser:Number(secPerUser.toFixed(1)),
+ etaSeconds,
+ etaHours:Number((etaSeconds/3600).toFixed(1)),
+ lastError:bulkLastError
+ }
+}
+async function syncShipsForBulk(id){
+ const m=get(id)
+ if(!m||!hasShipsBudget())return {skipped:true}
+ let records=new Map(),source='none',ghUser=m.githubUsername||'',suggestions=m.shipsMatch?.suggestions||[]
+ try{
+ const direct=await fetchShipsByPath('/users/'+encodeURIComponent(id)+'/ships',{},id,null,m.token)
+ if(direct.rateLimited)return {rateLimited:true}
+ records=direct.records
+ if(records.size)source='slack_id'
+ if(!records.size&&Array.isArray(m.githubRepos)&&m.githubRepos.length){
+ const repoRecords=new Map()
+ for(const repoUrl of m.githubRepos.slice(0,5)){
+ if(!hasShipsBudget())return {rateLimited:true}
+ const lk=await lookupShipsByRepoUrl(repoUrl)
+ if(lk.rateLimited)return {rateLimited:true}
+ for(const [rid,item] of lk.records)repoRecords.set(rid,item)
+ }
+ if(repoRecords.size){
+ records=repoRecords
+ source='manual-repo'
+ ghUser=extractGithubFromUrl(m.githubRepos[0])||ghUser
+ }
+ }
+ if(!records.size){
+ const ghFromProfile=findProfileGithub(m)
+ if(ghFromProfile&&hasShipsBudget()){
+ const byGh=await fetchShipsByPath('/ships',{github_username:ghFromProfile.username},id,ghFromProfile.username,m.token)
+ if(byGh.rateLimited)return {rateLimited:true}
+ if(byGh.records?.size){
+ records=byGh.records
+ source=ghFromProfile.source
+ ghUser=ghFromProfile.username
+ }
+ }
+ }
+ if(!records.size&&!m.manualEdits?.githubUsername&&hasShipsBudget()){
+ const sug=await suggestGithubMatches(m)
+ if(sug.rateLimited)return {rateLimited:true}
+ suggestions=sug.suggestions||[]
+ const best=suggestions[0]
+ if(best&&best.confidence>=0.80&&hasShipsBudget()){
+ const bySug=await fetchShipsByPath('/ships',{github_username:best.githubUsername},id,best.githubUsername,m.token)
+ if(bySug.rateLimited)return {rateLimited:true}
+ if(bySug.records?.size){
+ records=bySug.records
+ source='autocomplete-similar'
+ ghUser=best.githubUsername
+ }
+ }
+ }
+ if(!records.size&&m.extra?.Email&&hasShipsBudget()){
+ const byMail=await searchShipsByEmail(m.extra.Email,id,m.token,{includeOtter:false})
+ if(byMail.rateLimited)return {rateLimited:true}
+ if(byMail.records?.size){
+ records=byMail.records
+ source=byMail.source
+ ghUser=byMail.githubUsername||ghUser
+ }else if(byMail.suggestions?.length&&!suggestions.length){
+ suggestions=byMail.suggestions
+ }
+ }
+ const latest=get(id)
+ if(latest){
+ latest.projects=[...records.values()].map(mapShipRecord)
+ latest.shipsMatch={source,githubUsername:ghUser,confidence:records.size?1:0,suggestions,checkedAt:now()}
+ if(ghUser&&!latest.githubUsername&&!latest.manualEdits?.githubUsername)latest.githubUsername=ghUser
+ latest.updated=now();latest.error=false
+ save(latest)
+ dequeue(id)
+ }
+ return {ok:true,found:records.size}
+ }catch(e){
+ return {error:clean(e?.message||'Ships lookup failed',180)}
+ }
+}
+async function tickBulkQueue(){
+ if(demo||bulkRunning||isBulkPaused()||!requests.isReady()||requests.isBusy()||now()<bulkBackoffUntil)return
+ const opts=getBulkOptions()
+ if(opts.includes('ships')&&!hasShipsBudget())return
+ const nextItem=rows("SELECT rowid,id,username FROM bulk_queue WHERE state='pending' ORDER BY rowid ASC LIMIT 1")[0]
+ if(!nextItem)return
+ bulkRunning=true
+ if(!bulkStartedAt)bulkStartedAt=now()
+ run("UPDATE bulk_queue SET state='processing',attempts=attempts+1,updated=? WHERE id=?",now(),nextItem.id)
+ try{
+ const slackOpts=opts.filter(o=>o==='details'||o==='scan')
+ const runOpts=slackOpts.length?slackOpts:['details']
+ const res=await requests.reask(nextItem.id,runOpts)
+ if(res?.ok===false){
+ const err=String(res.error||'Import failed')
+ if(/Slack rate limited/i.test(err)){
+ bulkBackoffUntil=now()+60000
+ bulkLastError=err
+ run("UPDATE bulk_queue SET state='pending',error=?,updated=? WHERE id=?",clean(err,180),now(),nextItem.id)
+ }else if(/invalid_auth|token_revoked|account_inactive|not_allowed_token_type|missing_scope · users\.info/i.test(err)){
+ setBulkPaused(true)
+ bulkLastError='Auto-paused: '+err
+ run("UPDATE bulk_queue SET state='pending',error=?,updated=? WHERE id=?",clean(err,180),now(),nextItem.id)
+ audit({id:owner},'Bulk queue auto-paused · '+err)
+ }else if(/Invalid member|user_not_found/i.test(err)){
+ run("UPDATE bulk_queue SET state='skipped',error=?,updated=? WHERE id=?",clean(err,180),now(),nextItem.id)
+ }else{
+ bulkLastError=err
+ run("UPDATE bulk_queue SET state='failed',error=?,updated=? WHERE id=?",clean(err,180),now(),nextItem.id)
+ }
+ return
+ }
+ if(opts.includes('ships')&&get(nextItem.id)){
+ const sRes=await syncShipsForBulk(nextItem.id)
+ if(sRes?.rateLimited){
+ bulkBackoffUntil=now()+Math.max(15000,shipsRetrySeconds()*1000)
+ bulkLastError='Ships rate limit reached; resuming automatically.'
+ run("UPDATE bulk_queue SET state='pending',error=?,updated=? WHERE id=?",bulkLastError,now(),nextItem.id)
+ return
+ }
+ }
+ bulkLastError=''
+ bulkDoneSession++
+ run("UPDATE bulk_queue SET state='done',error='',updated=? WHERE id=?",now(),nextItem.id)
+ }catch(e){
+ const err=String(e?.message||'Bulk import error')
+ if(/wait for the current job/i.test(err)){
+ run("UPDATE bulk_queue SET state='pending',updated=? WHERE id=?",now(),nextItem.id)
+ }else{
+ bulkLastError=err
+ run("UPDATE bulk_queue SET state='failed',error=?,updated=? WHERE id=?",clean(err,180),now(),nextItem.id)
+ }
+ }finally{
+ bulkRunning=false
+ }
+}
+setInterval(()=>tickBulkQueue().catch(()=>{}),3000).unref()
 if(!demo&&env.SLACK_APP_TOKEN&&env.SLACK_TEAM_ID){
  const {connect}=await import('./slack.mjs')
  const start=()=>connect(env.SLACK_APP_TOKEN,{
@@ -615,19 +812,96 @@ export const server=createServer(async(req,res)=>{
  })
  cleanQueue()
  pruneShipsWindow()
- return send({admin,flags,demo,workspaceUrl,expiresAt:s?.end,sessionHours:sessionHours(),id:u.id,hca:u.hca,connected:true,people,invites:admin?requests.status():undefined,
+ return send({admin,flags,demo,workspaceUrl,expiresAt:s?.end,sessionHours:sessionHours(),id:u.id,hca:u.hca,connected:true,people,invites:admin?requests.status():undefined,bulk:admin?bulkStatus():undefined,
  syncState:{ownQueued:pending().some(e=>e.id===u.id),...(can('sync')?{queued:pending().length,connected:list().filter(connected).length,active,next:until('*'),shipsWindowUsed:shipsReqTimes.length,shipsWindowLimit:SHIPS_MAX_PER_WINDOW}: {})},
  labels:can('status')?Object.fromEntries(rows('SELECT * FROM labels').map(r=>[r.key,r.label])):{},
  keys:admin?keys():[],grants:admin?Object.fromEntries(rows('SELECT * FROM grants').map(r=>[r.key,JSON.parse(r.flags)])):{},
  audit:admin?rows('SELECT * FROM audit ORDER BY rowid DESC LIMIT 20'):[]})
  }
  if(req.method!=='POST'||req.headers.origin!==origin||req.headers['content-type']!=='application/json')return deny()
- let body=''
- req.setEncoding('utf8')
- for await(const chunk of req){body+=chunk;if(body.length>64000)return deny()}
+ if(path==='/bulk-import-json'&&!admin)return deny()
+ const maxBytes=path==='/bulk-import-json'?BULK_MAX_BYTES:64000
+ const declaredLen=Number(req.headers['content-length'])
+ if(Number.isFinite(declaredLen)&&declaredLen>maxBytes){
+ req.destroy()
+ return send({error:path==='/bulk-import-json'?'File exceeds 20 MB limit':'Request too large'},413)
+ }
+ const chunks=[]
+ let totalBytes=0
+ for await(const chunk of req){
+ const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk)
+ totalBytes+=buf.length
+ if(totalBytes>maxBytes){
+ req.destroy()
+ return send({error:path==='/bulk-import-json'?'File exceeds 20 MB limit':'Request too large'},413)
+ }
+ chunks.push(buf)
+ }
+ const body=Buffer.concat(chunks).toString('utf8')
  const b=JSON.parse(body)
  if(!allowed(u)||(!demo&&(sessions.get(sid)!==s||!valid(s))))return deny()
  if(s)s.last=now()
+ if(path==='/bulk-import-json'){
+ if(!admin)return deny()
+ const rowsIn=Array.isArray(b)?b:(Array.isArray(b?.members)?b.members:null)
+ if(!rowsIn)return send({error:'Expected a JSON array of { username, slack_id } objects.'},400)
+ if(!rowsIn.length)return send({error:'JSON file contains no members.'},400)
+ if(rowsIn.length>500000)return send({error:'Too many rows (max 500,000).'},400)
+ const queryOpts=q.get('options')?q.get('options').split(','):null
+ const requestedOpts=Array.isArray(b?.options)?b.options:(queryOpts||null)
+ if(requestedOpts){
+ try{setBulkOptions(requestedOpts)}catch(e){return send({error:e.message},400)}
+ }
+ const insert=db.prepare("INSERT OR IGNORE INTO bulk_queue(id,username,state,error,attempts,updated) VALUES(?,?,'pending','',0,?)")
+ let queued=0,duplicates=0,skippedInvalid=0
+ const ts=now()
+ db.exec('BEGIN IMMEDIATE')
+ try{
+ for(const item of rowsIn){
+ const id=clean(item?.slack_id,40).toUpperCase()
+ const uname=clean(typeof item?.username==='string'?item.username:'',80)
+ if(!/^U[A-Z0-9]{6,}$/.test(id)){skippedInvalid++;continue}
+ if(insert.run(id,uname,ts).changes)queued++
+ else duplicates++
+ }
+ db.exec('COMMIT')
+ }catch(e){db.exec('ROLLBACK');throw e}
+ if(queued>0&&!rows("SELECT 1 FROM settings WHERE key='bulkPaused'").length)setBulkPaused(false)
+ bulkStartedAt=0;bulkDoneSession=0
+ const st=bulkStatus()
+ audit(u,'Bulk queued '+queued+' members ('+duplicates+' existing, '+skippedInvalid+' invalid skipped)')
+ return send({ok:true,queued,duplicates,skippedInvalid,bulk:st,message:'Queued '+queued+' members for background import ('+st.etaHours+' h ETA).'})
+ }
+ if(path==='/bulk-status'){
+ if(!admin)return deny()
+ return send({ok:true,...bulkStatus()})
+ }
+ if(path==='/bulk-control'){
+ if(!admin)return deny()
+ const act=clean(b?.action,40)
+ if(act==='pause'){
+ setBulkPaused(true)
+ audit(u,'Bulk queue paused')
+ }else if(act==='resume'){
+ setBulkPaused(false);bulkBackoffUntil=0;bulkStartedAt=0;bulkDoneSession=0
+ audit(u,'Bulk queue resumed')
+ }else if(act==='retry-failed'){
+ const ch=run("UPDATE bulk_queue SET state='pending',error='',updated=? WHERE state='failed'",now()).changes
+ bulkBackoffUntil=0
+ audit(u,'Bulk queue retried '+ch+' failed items')
+ }else if(act==='clear-done'){
+ run("DELETE FROM bulk_queue WHERE state IN ('done','skipped')")
+ audit(u,'Bulk queue cleared completed items')
+ }else if(act==='clear-all'){
+ setBulkPaused(true)
+ run('DELETE FROM bulk_queue')
+ bulkLastError='';bulkStartedAt=0;bulkDoneSession=0
+ audit(u,'Bulk queue cleared')
+ }else if(act==='set-options'){
+ try{setBulkOptions(b?.options)}catch(e){return send({error:e.message},400)}
+ }else return send({error:'Unknown bulk action'},400)
+ return send({ok:true,bulk:bulkStatus(),message:'Bulk queue updated.'})
+ }
  if(path==='/member-update'){
  if(!admin)return deny()
  const id=clean(b.id,40).toUpperCase()
@@ -713,7 +987,7 @@ export const server=createServer(async(req,res)=>{
  if(res.rateLimited)return send({error:'Ships rate limit reached. Retry in '+shipsRetrySeconds()+'s.'},429)
  const latest=get(id)
  if(latest){
- const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||Math.random(),p]))
+ const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||(String(p.ysws||'')+':'+String(p.description||'').slice(0,80)),p]))
  for(const [rid,item] of res.records)merged.set(rid,item)
  latest.projects=[...merged.values()]
  if(res.githubUsername&&!latest.githubUsername&&!latest.manualEdits?.githubUsername)latest.githubUsername=res.githubUsername
@@ -760,7 +1034,7 @@ export const server=createServer(async(req,res)=>{
  }
  const latest=get(id)
  if(latest){
- const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||Math.random(),p]))
+ const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||(String(p.ysws||'')+':'+String(p.description||'').slice(0,80)),p]))
  for(const [rid,item] of foundMap)merged.set(rid,item)
  latest.projects=[...merged.values()]
  latest.shipsMatch={
@@ -837,7 +1111,7 @@ export const server=createServer(async(req,res)=>{
  if(res.rateLimited)return send({error:'Ships rate limit reached. Retry in '+shipsRetrySeconds()+'s.'},429)
  const latest=get(id)
  if(latest){
- const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||Math.random(),p]))
+ const merged=new Map((latest.projects||[]).map(p=>[p.id||p.code_url||(String(p.ysws||'')+':'+String(p.description||'').slice(0,80)),p]))
  for(const [rid,item] of res.records)merged.set(rid,item)
  latest.projects=[...merged.values()]
  latest.share=true

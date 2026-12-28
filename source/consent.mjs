@@ -555,5 +555,5 @@ CREATE TABLE IF NOT EXISTS field_labels(id TEXT PRIMARY KEY,label TEXT,updated I
  const events=sql("SELECT at,actor,action FROM audit WHERE action LIKE 'Approved profile imported%' OR action LIKE 'Import failed%' OR action LIKE 'Channel names resolved%' ORDER BY rowid DESC LIMIT 10").all()
  return {ready:ready(),busy,progress,counts,events}
  }
- return {preview,send,reask,resolveMemberChannels,answer,leave,status}
+ return {preview,send,reask,resolveMemberChannels,answer,leave,status,isBusy:()=>busy,isReady:ready}
 }

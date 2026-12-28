@@ -60,16 +60,33 @@ function lookupPage(){
  if(d.admin){$('#lookupresults').insertAdjacentHTML('beforeend',btn('Auto import','request-consent'))}
  }
 }
+const MAX_CONTACTS_BYTES=20*1024*1024
 function contactsFromJSON(text){
- if(text.length>64000)throw Error('Choose a file under 64 KB.')
+ if(typeof text!=='string'||text.length>MAX_CONTACTS_BYTES)throw Error('Choose a file under 20 MB.')
  const arr=JSON.parse(text),rows=Array.isArray(arr)?arr:[arr],ids=new Set()
- if(!rows.length||rows.length>200)throw Error('Use 1 to 200 contacts.')
+ if(!rows.length||rows.length>500000)throw Error('Use 1 to 500,000 contacts.')
  return rows.map((v,i)=>{
  const name=String(v?.username||'').trim().replace(/^@/,'')
  const id=String(v?.slack_id||'').trim().toUpperCase()
  if(typeof v?.username!=='string'||!name||name.length>80||/[\x00-\x1f]/.test(name)||!/^U[A-Z0-9]{6,}$/.test(id)||ids.has(id))throw Error('Invalid contact or repeated Slack ID at row '+(i+1))
  ids.add(id);return {name,id}
  })
+}
+function fmtEta(sec){
+ const s=Math.max(0,Math.round(Number(sec)||0))
+ if(!s)return '0s'
+ const days=Math.floor(s/86400),hrs=Math.floor((s%86400)/3600),mins=Math.floor((s%3600)/60)
+ if(days>0)return days+'d '+hrs+'h'
+ if(hrs>0)return hrs+'h '+mins+'m'
+ return mins>0?mins+'m':s+'s'
+}
+function paintBulk(){
+ const box=$('#bulkstatus')
+ if(!box)return
+ const b=d?.bulk||{}
+ const stateLabel=!b.total?'Idle':b.paused?'Paused':!b.ready?'Missing Slack credentials':b.pending||b.processing?'Running in background':'Complete'
+ const errHtml=b.lastError?'<p class="danger">'+esc(b.lastError)+'</p>':''
+ box.innerHTML='<h3>Bulk queue · '+esc(stateLabel)+'</h3><p>'+Number(b.pending||0).toLocaleString()+' pending · '+Number(b.processing||0)+' processing · '+Number(b.done||0).toLocaleString()+' done · '+Number(b.skipped||0).toLocaleString()+' skipped · '+Number(b.failed||0).toLocaleString()+' failed</p><p class="muted">Estimated remaining: '+esc(fmtEta(b.etaSeconds))+' (~'+esc(b.secPerUser||0)+'s/user · options: '+esc((b.options||[]).join(', '))+')</p>'+errHtml
 }
 function paintDelivery(){
  const info=d.invites||{},counts=info.counts||{}
@@ -92,24 +109,77 @@ async function refreshDelivery(){
  const current=await r.json()
  if(previous!==d||page!=='Auto Import')return
  if(!current.admin||current.id!==previous.id)return lockScreen()
- d=current;paintDelivery()
+ d=current;paintDelivery();paintBulk()
  }catch{if(page==='Auto Import'&&$('#delivery'))$('#delivery').textContent='Status unavailable. Retrying…'}finally{checking=false}
 }
 function invitationPage(){
- main.innerHTML=`<div class="eye">Owner / Slack</div><h1>Auto Import</h1><section class="box"><p>Preview up to 50 recent thread authors per batch from #what-is-my-slack-id. Zero Slack messages or DMs are sent during preview or import.</p><form><div class="row"><label>From · IST<input id="startinvite" placeholder="DD/MM/YY"></label><label>Through · IST<input id="endinvite" placeholder="DD/MM/YY"></label></div><label>Or send one direct request instead<input id="targetinvite" placeholder="Slack ID, shared name or @handle"></label><label>Optional local contacts JSON<input id="contacts" type="file" accept=".json,application/json"></label><small>Username and Slack ID pairs stay in this tab. Choose one recipient and verify the ID before sending.</small><label>Choose recipient<select id="contactpick"><option value="">Select a contact</option></select></label><button class="primary">Preview recipients</button></form><article id="sendpanel" role="status"></article><div id="delivery" aria-live="polite"></div>${btn('Refresh progress','delivery-refresh')}</section>`
+ main.innerHTML=`<div class="eye">Owner / Slack</div><h1>Auto Import</h1><section class="box"><p>Preview up to 50 recent thread authors per batch from #what-is-my-slack-id. Zero Slack messages or DMs are sent during preview or import.</p><form><div class="row"><label>From · IST<input id="startinvite" placeholder="DD/MM/YY"></label><label>Through · IST<input id="endinvite" placeholder="DD/MM/YY"></label></div><label>Or send one direct request instead<input id="targetinvite" placeholder="Slack ID, shared name or @handle"></label><label>Optional local contacts JSON<input id="contacts" type="file" accept=".json,application/json"></label><small>Username and Slack ID pairs stay in this tab. Choose one recipient and verify the ID before sending.</small><label>Choose recipient<select id="contactpick"><option value="">Select a contact</option></select></label><button class="primary">Preview recipients</button></form><article id="sendpanel" role="status"></article><div id="delivery" aria-live="polite"></div>${btn('Refresh progress','delivery-refresh')}</section>
+<section class="box kv-box"><h3>Bulk JSON Background Queue (up to 20 MB)</h3>
+<p class="muted">Upload a large Slack members JSON file (for example 124k entries). Processing runs slowly in the background using read-only Slack GET calls and Ships v2 rate limits (50 req / 2 min). Restarts resume automatically.</p>
+<p class="row"><label><input type="checkbox" name="bulkOpt" value="details" checked> Slack details &amp; custom fields</label><label><input type="checkbox" name="bulkOpt" value="ships" checked> Ships v2 projects</label><label><input type="checkbox" name="bulkOpt" value="scan"> SlackScan thread (latest 500 posts)</label></p>
+<label class="dropzone" id="bulkdrop">Choose or drop JSON file (max 20 MB)<input id="bulkfile" type="file" accept=".json,application/json"></label>
+<p id="bulkpreview" role="status" class="muted"></p>
+<div class="row"><button type="button" class="primary" id="bulkstart" disabled>Queue for background import</button>${btn('Pause','bulk-pause')}${btn('Resume','bulk-resume')}${btn('Retry failed','bulk-retry')}${btn('Clear done','bulk-clear-done')}${btn('Clear all','bulk-clear-all','danger')}</div>
+<div id="bulkstatus" aria-live="polite"></div></section>`
  const form=$('form'),panel=$('#sendpanel')
  paintDelivery()
  let contacts=[]
  const pick=$('#contactpick'),target=$('#targetinvite')
+ paintBulk()
+ const opts=d?.bulk?.options||['details','ships']
+ main.querySelectorAll('input[name=bulkOpt]').forEach(cb=>{cb.checked=opts.includes(cb.value)})
+ let bulkRaw='',bulkCount=0
+ const handleBulkFile=async file=>{
+ bulkRaw='';bulkCount=0;$('#bulkstart').disabled=true;$('#bulkpreview').textContent=''
+ if(!file)return
+ if(file.size>MAX_CONTACTS_BYTES){$('#bulkpreview').textContent='File exceeds 20 MB limit.';return}
+ try{
+ const text=await file.text()
+ const parsed=JSON.parse(text)
+ const list=Array.isArray(parsed)?parsed:null
+ if(!list||!list.length){$('#bulkpreview').textContent='JSON must be a non-empty array of { username, slack_id } objects.';return}
+ let valid=0,invalid=0
+ const seen=new Set()
+ for(const v of list){
+ const sid=String(v?.slack_id||'').trim().toUpperCase()
+ if(!/^U[A-Z0-9]{6,}$/.test(sid)){invalid++;continue}
+ if(!seen.has(sid)){seen.add(sid);valid++}
+ }
+ bulkRaw=text;bulkCount=valid
+ const chosenOpts=Array.from(main.querySelectorAll('input[name=bulkOpt]:checked'),x=>x.value)
+ const secPer=(chosenOpts.includes('scan')?9.1:2.6)+(chosenOpts.includes('ships')?2.4:0)
+ $('#bulkpreview').textContent=file.name+' ('+(file.size/1024/1024).toFixed(2)+' MB) · '+valid.toLocaleString()+' unique valid IDs · '+invalid+' skipped · Est. '+fmtEta(valid*secPer)
+ $('#bulkstart').disabled=valid===0
+ }catch{$('#bulkpreview').textContent='Invalid JSON file.'}
+ }
+ $('#bulkfile').onchange=e=>handleBulkFile(e.target.files[0])
+ $('#bulkdrop').ondragover=e=>e.preventDefault()
+ $('#bulkdrop').ondrop=e=>{e.preventDefault();handleBulkFile(e.dataTransfer.files[0])}
+ $('#bulkstart').onclick=async()=>{
+ if(!bulkRaw||!bulkCount)return
+ const chosenOpts=Array.from(main.querySelectorAll('input[name=bulkOpt]:checked'),x=>x.value)
+ if(!chosenOpts.length){note('Select at least one import field.');return}
+ if(!confirm('Queue '+bulkCount.toLocaleString()+' members for background import?'))return
+ const btnEl=$('#bulkstart');btnEl.disabled=true;btnEl.textContent='Uploading…'
+ try{
+ const r=await fetch('/bulk-import-json?options='+encodeURIComponent(chosenOpts.join(',')),{method:'POST',headers:{'Content-Type':'application/json'},body:bulkRaw})
+ const res=await r.json()
+ if(!r.ok){note(res.error||'Upload failed');btnEl.disabled=false;btnEl.textContent='Queue for background import';return}
+ note(res.message||'Queued')
+ bulkRaw='';btnEl.textContent='Queue for background import'
+ $('#bulkpreview').textContent=res.message||'Queued.'
+ await load()
+ }catch{note('Upload failed. Check connection.');btnEl.disabled=false;btnEl.textContent='Queue for background import'}
+ }
  $('#contacts').onchange=async e=>{
  const file=e.target.files[0]
  contacts=[];pick.length=1;target.value='';revision++;panel.textContent=''
  if(!file)return
  try{
- if(file.size>64000)throw Error('Choose a file under 64 KB.')
+ if(file.size>MAX_CONTACTS_BYTES)throw Error('Choose a file under 20 MB.')
  contacts=contactsFromJSON(await file.text())
- for(const c of contacts)pick.add(new Option('@'+c.name+' · '+c.id,c.id))
- panel.textContent='Choose a contact or type a username.'
+ for(const c of contacts.slice(0,200))pick.add(new Option('@'+c.name+' · '+c.id,c.id))
+ panel.textContent=contacts.length>200?contacts.length.toLocaleString()+' contacts loaded (showing first 200 in dropdown; use Bulk JSON Queue below for all).':'Choose a contact or type a username.'
  }catch(err){panel.textContent=err instanceof SyntaxError?'Invalid JSON':err.message}
  }
  pick.onchange=()=>{target.value=pick.value;revision++;panel.textContent=''}
@@ -461,6 +531,11 @@ document.onclick=async e=>{
  if(cmd==='revoke'&&confirm('Revoke '+arg+' and remove any linked profile and shared projects?'))post('access',{key:arg,remove:true})
  if(cmd==='remove'&&confirm('Delete your shared profile and synced projects?'))post('remove')
  if(cmd==='delivery-refresh')return refreshDelivery()
+ if(cmd==='bulk-pause')return post('bulk-control',{action:'pause'})
+ if(cmd==='bulk-resume')return post('bulk-control',{action:'resume'})
+ if(cmd==='bulk-retry')return post('bulk-control',{action:'retry-failed'})
+ if(cmd==='bulk-clear-done')return post('bulk-control',{action:'clear-done'})
+ if(cmd==='bulk-clear-all'&&confirm('Clear all queued, done, and failed bulk import items?'))return post('bulk-control',{action:'clear-all'})
  if(cmd==='refresh')return load()
  if(['sync','sync-all','sync-own'].includes(cmd)){el.disabled=true;el.textContent='Queuing…';await post(cmd)}
 }
